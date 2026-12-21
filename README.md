@@ -27,17 +27,18 @@ Nếu repo để private, máy cài phải có quyền đọc repo và đã đă
 
 ## Dùng
 
-Thanh trên ô chat có hai mode:
+Thanh trên ô chat có ba nút:
 
-- **normal**: tin gõ vào tới Claude ngay.
-- **idle**: tin gõ vào được xếp vào queue. Claude rảnh thì nhận ý đầu tiên, xong ý này mới sang ý sau.
+- **claude**: Claude tự trả lời và tự làm, không gọi NA. Queue đứng yên.
+- **normal**: tin gõ vào tới Claude ngay, Claude tự động làm theo quy trình NA.
+- **idle**: tin gõ vào được xếp vào queue. Claude rảnh thì nhận ý đầu tiên và làm theo quy trình NA, xong ý này mới sang ý sau.
 
-Ở idle, lệnh `/...`, thông báo của app và tin có tệp đính kèm vẫn đi thẳng tới Claude. Muốn trả lời Claude ngay thì chuyển về normal trước.
+Ở idle, lệnh `/...`, thông báo của app và tin có tệp đính kèm vẫn đi thẳng tới Claude. Muốn hỏi hoặc trả lời Claude ngay thì bấm **claude** trước.
 
 Nút **Tạm dừng** giữ queue lại, nút **Queue** mở pane danh sách. Queue lưu riêng cho từng project. Lệnh tương đương:
 
 ```
-/na [normal|idle|pause|resume|add <ý tưởng>]
+/na [claude|normal|idle|pause|resume|add <ý tưởng>]
 ```
 
 ## Quy trình trong CLAUDE.md
@@ -47,6 +48,7 @@ Mod nhắc Claude làm "theo quy trình NA trong CLAUDE.md", nên project cần 
 ```markdown
 # Quy trình Claude + NA
 
+- Mode `claude`: Claude tự trả lời và tự làm, không giao NA. Mode `normal`, `idle`: tự động theo quy trình dưới đây.
 - Claude viết spec, chia việc thành cây, gộp kết quả. NA làm từng lá và review.
 - Context của NA là 32k token: mỗi lá có một mục tiêu và dùng khoảng 20k token trở xuống.
 - Tên run là `<việc>-n16`; 5 reviewer của lá đó là `<việc>-n16-r1` đến `-r5`.

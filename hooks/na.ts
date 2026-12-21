@@ -1,5 +1,7 @@
 import type { Board, Idea, Mode } from '../types'
 
+export const MODES = ['claude', 'normal', 'idle'] as const satisfies readonly Mode[]
+
 export const EMPTY_BOARD: Board = {
   mode: 'normal',
   isPaused: false,
@@ -56,14 +58,25 @@ export const nextIdea = (board: Board): Idea | undefined =>
     ? board.ideas.find(idea => idea.status === 'queued')
     : undefined
 
+/** What Claude is told with each prompt; only the person's own takes orders. */
+export const modeContext = (mode: Mode, isOwn: boolean): string => {
+  const now = `Mode NA hiện tại: ${mode}.`
+  if (!isOwn) return now
+  return mode === 'claude'
+    ? `${now} Claude tự xử lý tin này, không giao việc mới cho NA. Cây NA đang chạy dở vẫn theo quy trình.`
+    : `${now} Tự động làm việc trong tin này theo quy trình NA trong CLAUDE.md, priority "${mode}", không cần hỏi lại có dùng NA không.`
+}
+
 export const ideaPrompt = (idea: Idea, mode: Mode): string =>
   [
     `Ý tưởng #${idea.id} người dùng gõ vào ô chat, lấy từ queue NA (mode ${mode}):`,
     '',
     idea.text,
     '',
-    `Làm theo quy trình NA trong CLAUDE.md: spec ngắn, chia cây, giao lá cho NA với priority "${mode}".`,
-    `Xong tới nút gốc thì gọi tool idea_done của na-control với id ${idea.id}, status "done"; cần người dùng quyết thì status "blocked" kèm note.`,
+    mode === 'claude'
+      ? 'Claude tự làm, không giao NA.'
+      : `Làm theo quy trình NA trong CLAUDE.md: spec ngắn, chia cây, giao lá cho NA với priority "${mode}".`,
+    `Xong hết thì gọi tool idea_done của na-control với id ${idea.id}, status "done"; cần người dùng quyết thì status "blocked" kèm note.`,
   ].join('\n')
 
 /**

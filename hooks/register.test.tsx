@@ -186,10 +186,31 @@ test('news in the prompt queue is no longer held, so a reload cannot send it twi
   await clock.advance(1000)
 })
 
-test('every prompt carries the mode', async ($, on) => {
+test('claude mode sends all to Claude alone and holds the queue', async ($, on) => {
+  const { world, clock } = await setUp($, on)
+  await runNa($, 'claude')
+  const sent = await type($, 'thêm nút xuất Word')
+  expect(sent.drop).toBe(undefined)
+  expect(JSON.stringify(sent.context)).toContain('không giao việc mới cho NA')
+  await runNa($, 'add Một')
+  await endTurn($)
+  await clock.settle()
+  expect(world.prompts).toEqual(['thêm nút xuất Word'])
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'run-1' })
+  await clock.settle()
+  expect(world.prompts[1]).toContain('Claude tự làm')
+  await ui.unmount()
+})
+
+test('normal mode tells Claude to use NA; news carries the mode alone', async ($, on) => {
   await setUp($, on)
-  const sent = await type($, 'hi')
-  expect(JSON.stringify(sent.context)).toContain('Mode NA hiện tại: normal')
+  const sent = await type($, 'thêm nút xuất Word')
+  expect(JSON.stringify(sent.context)).toContain('theo quy trình NA')
+  expect(JSON.stringify(sent.context)).toContain('normal')
+  await runNa($, 'claude')
+  const other = await type($, 'tin nền', { origin: { kind: 'task-notification' } })
+  expect(other.context).toEqual(['Mode NA hiện tại: claude.'])
 })
 
 test('the pane shows runs with their reviews counted', async ($, on) => {
@@ -206,6 +227,9 @@ for (const surface of ['desktop', 'terminal'] as const)
   test(`the ${surface} band switches mode and pauses, the pane runs an idea`, async ($, on) => {
     const { world, clock } = await setUp($, on)
     const band = await $.ui.mount({ ...BAND, surface } as any)
+    await band.press({ key: 'mode-claude' })
+    await clock.settle()
+    expect(await band.find({ type: 'Text', text: /Claude tự làm/ })).toBeDefined()
     await band.press({ key: 'mode-idle' })
     await clock.settle()
     await band.press({ key: 'pause' })

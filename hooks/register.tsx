@@ -8,6 +8,8 @@ import {
   EMPTY_BOARD,
   ideaPrompt,
   isTyped,
+  modeContext,
+  MODES,
   nextIdea,
   removeIdea,
   setIdea,
@@ -208,7 +210,7 @@ const setPaused = async ($: Dollar, isPaused: boolean) => {
   start($, feed($))
 }
 
-/** Normal mode hands the idea over at once; idle mode queues it. */
+/** Normal mode hands the idea over at once; the other modes queue it. */
 const submitIdea = async ($: Dollar, text: string) => {
   const words = text.trim()
   if (words === '') return
@@ -222,7 +224,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'na',
       description: 'Mở pane NA, đổi mode hoặc thêm ý tưởng',
-      argumentHint: '[normal|idle|pause|resume|add <ý tưởng>]',
+      argumentHint: '[claude|normal|idle|pause|resume|add <ý tưởng>]',
       immediate: true,
     })
     await $.tool.register({
@@ -251,9 +253,10 @@ export const register: Register = on => {
 
   on('command.run', { command: 'na' }, async ($, e) => {
     const [verb = '', ...rest] = e.args.trim().split(/\s+/)
-    if (verb === 'normal' || verb === 'idle') {
-      await setMode($, verb)
-      return { text: `NA: mode ${verb}.` }
+    const mode = MODES.find(one => one === verb)
+    if (mode) {
+      await setMode($, mode)
+      return { text: `NA: mode ${mode}.` }
     }
     if (verb === 'pause' || verb === 'resume') {
       await setPaused($, verb === 'pause')
@@ -268,7 +271,7 @@ export const register: Register = on => {
       text:
         verb === ''
           ? 'Đã mở pane NA.'
-          : 'Dùng: /na [normal|idle|pause|resume|add <ý tưởng>]',
+          : 'Dùng: /na [claude|normal|idle|pause|resume|add <ý tưởng>]',
     }
   })
 
@@ -312,7 +315,7 @@ export const register: Register = on => {
 
     return next({
       ...e,
-      context: [...(e.context ?? []), `Mode NA hiện tại: ${mode} (priority "${mode}").`],
+      context: [...(e.context ?? []), modeContext(mode, isTyped(e))],
     })
   })
 
@@ -355,9 +358,11 @@ export const register: Register = on => {
             ? `${blocked.length} cần bạn quyết`
             : active
               ? `đang làm #${active.id} ${active.text}`
-              : mode === 'idle'
-                ? 'tin gõ vào sẽ xếp hàng'
-                : 'tin gõ vào chạy ngay',
+              : {
+                  claude: 'Claude tự làm, không qua NA',
+                  normal: 'tin gõ vào giao NA ngay',
+                  idle: 'tin gõ vào sẽ xếp hàng',
+                }[mode],
         isUrgent: blocked.length > 0,
       },
       {
@@ -382,7 +387,7 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" width={Svg ? undefined : e.props.bodyColumns}>
         <Box alignItems="center" gap={1}>
-          {(['normal', 'idle'] as const).map(one => (
+          {MODES.map(one => (
             <Button
               key={`mode-${one}`}
               label={one}
@@ -525,8 +530,8 @@ export const register: Register = on => {
               <Text color={muted} wrap="truncate-end">
                 {waiting.length > 0
                   ? `${waiting.length} tin chờ Claude`
-                  : mode === 'normal'
-                    ? 'Giao ngay'
+                  : mode !== 'idle'
+                    ? { claude: 'Claude tự làm', normal: 'Giao ngay' }[mode]
                     : isPaused
                       ? 'Queue đang dừng'
                       : 'Lần lượt khi rảnh'}

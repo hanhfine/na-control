@@ -1,4 +1,5 @@
-export type Mode = 'normal' | 'idle'
+/** `claude`: Claude works alone. The other two hand the work to NA. */
+export type Mode = 'claude' | 'normal' | 'idle'
 
 export type Idea = {
   id: number
