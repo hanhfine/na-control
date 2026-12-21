@@ -1,7 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import type { Board } from '../types'
-import { addIdea, EMPTY_BOARD, nextIdea, setIdea, summarizeRuns } from './na'
+import { addIdea, EMPTY_BOARD, nextIdea, parseRuns, setIdea, summarizeRuns } from './na'
+import { columnsOf, EMPTY_PLAN, progressOf, putTasks, removeTask, stepTask, summariesOf } from './tasks'
 
 const PANE = {
   plugin: 'na-control',
@@ -36,11 +37,11 @@ const BAND = {
 const type = ($: any, text: string, rest = {}) =>
   $.prompt.submit({ text, wait: false, origin: { kind: 'composer' }, ...rest })
 
-type World = { prompts: string[]; news: string[]; refuse: boolean; hold: boolean; list: string }
+type World = { prompts: string[]; news: string[]; refuse: boolean; hold: boolean; session: string; list: string }
 
 /** Stands for the engine and the `aaa` CLI beneath the mod. */
 const setUp = async ($: any, on: any) => {
-  const world: World = { prompts: [], news: [], refuse: false, hold: false, list: '' }
+  const world: World = { prompts: [], news: [], refuse: false, hold: false, session: 'session-1', list: '' }
   const clock = mock.clock(on)
   mock.store(on)
   mock.env(on, { HOME: '/home/me' })
@@ -50,7 +51,7 @@ const setUp = async ($: any, on: any) => {
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
   on('session.root', () => ({ value: '/project' }))
-  on('session.id', () => ({ value: 'session-1' }))
+  on('session.id', () => ({ value: world.session }))
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
   on('turn.start', (_: unknown, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
@@ -261,5 +262,195 @@ test('queue and run rules', () => {
   expect(nextIdea(setIdea(one, 1, { status: 'active' }))).toBe(undefined)
   const blocked = addIdea(setIdea(one, 1, { status: 'blocked' }), 'b')
   expect(nextIdea(blocked)?.id).toBe(2)
-  expect(summarizeRuns('ag-1  done  0m  lặng 1m  -  x\nag-2  running  0m  lặng 0m  -  y-n17')).toEqual(['y-n17 · running'])
+  const list = 'ag-1  done  0m  lặng 1m  -  x\nag-2  running  0m  lặng 0m  -  y-n17\nag-3  incomplete  9m  lặng 9m  ext/ag-3  y-n16'
+  expect(summarizeRuns(parseRuns(list))).toEqual(['y-n17 · running'])
+})
+
+const board = ($: any, job: string, tasks?: unknown[]) =>
+  $.tool.run({ tool: 'mcp__na-control__task_board', job, ...(tasks ? { tasks } : {}) } as any)
+
+for (const surface of ['desktop', 'terminal'] as const)
+  test(`the ${surface} pane shows the board and sets the counts Claude reads`, async ($, on) => {
+    const { world, clock } = await setUp($, on)
+    const first = await board($, 'ocr', [
+      { node: 'n1', title: 'Gộp' },
+      { node: 'n2', title: 'Quét' },
+      { node: 'n3', title: 'Lưu' },
+    ])
+    expect(first.result).toContain('n2 (Quét): 1 NA làm, 5 NA review')
+    expect(first.result).not.toContain('n1 (Gộp)')
+    const wide = { ...PANE.props, bodyColumns: 126 }
+    const ui = await $.ui.mount({ ...PANE, surface, props: wide } as any)
+    for (const id of ['todo', 'work', 'review', 'passed'])
+      expect(((await ui.find({ key: `column-ocr-${id}` })) as any).props.width).toBe(30)
+    expect(await ui.find({ type: 'Text', text: /^đạt 0\/2 · gộp 0\/1$/ })).toBeDefined()
+    // Merges are counted, not drawn; steppers wait for a press on their card.
+    expect(await ui.find({ key: 'card-ocr-n1' })).toBe(undefined)
+    expect(await ui.find({ type: 'Text', text: /^1 làm · 5 review$/ })).toBeDefined()
+    expect(await ui.find({ key: 'agents-ocr-n2-more' })).toBe(undefined)
+    await ui.press({ key: 'open-ocr-n2' })
+    await clock.settle()
+    expect(await ui.find({ key: 'agents-ocr-n3-more' })).toBe(undefined)
+    await ui.press({ key: 'agents-ocr-n2-more' })
+    await clock.settle()
+    await ui.press({ key: 'reviewers-ocr-n2-less' })
+    await clock.settle()
+    await ui.press({ key: 'default-reviewers-less' })
+    await clock.settle()
+    await ui.press({ key: 'default-reviewers-less' })
+    await clock.settle()
+
+    await ui.press({ key: 'apply-ocr' })
+    await clock.settle()
+    expect(world.prompts.length).toBe(1)
+    expect(world.prompts[0]).toContain('n2 (Quét): 2 NA làm, 4 NA review')
+    expect(world.prompts[0]).not.toContain('n3')
+    expect(await ui.find({ key: 'apply-ocr' })).toBe(undefined)
+
+    const again = await board($, 'ocr', [{ node: 'n2', title: 'Quét ảnh' }])
+    expect(again.result).toContain('n2 (Quét ảnh): 2 NA làm, 4 NA review')
+    expect(again.result).toContain('n3 (Lưu): 1 NA làm, 3 NA review')
+    await ui.press({ key: 'delete-ocr-n3' })
+    await clock.settle()
+    expect(await ui.find({ key: 'card-ocr-n3' })).toBe(undefined)
+    await ui.press({ key: 'apply-ocr' })
+    await clock.settle()
+    expect(world.prompts[1]).toContain('đã xóa: n3 (Lưu)')
+    expect(world.prompts[1]).not.toContain('n2')
+    // A status alone does not bring a deleted task back; a title does.
+    expect((await board($, 'ocr', [{ node: 'n3', status: 'todo' }])).result).toContain('đã xóa: n3 (Lưu)')
+    const back = (await board($, 'ocr', [{ node: 'n3', title: 'Lưu lại' }])).result
+    expect(back).toContain('n3 (Lưu lại): 1 NA làm')
+    expect(back).not.toContain('đã xóa')
+    await ui.press({ key: 'fold-ocr' })
+    await clock.settle()
+    expect(await ui.find({ key: 'card-ocr-n2' })).toBe(undefined)
+    await ui.press({ key: 'fold-ocr' })
+    await clock.settle()
+    expect(await ui.find({ key: 'card-ocr-n2' })).toBeDefined()
+    await ui.press({ key: 'drop-ocr' })
+    await clock.settle()
+    expect(await ui.find({ key: 'job-ocr' })).toBe(undefined)
+    await ui.unmount()
+  })
+
+for (const surface of ['desktop', 'terminal'] as const)
+  test(`the ${surface} pane keeps many jobs and ideas short`, async ($, on) => {
+    const { world, clock } = await setUp($, on)
+    await board($, 'cu', [{ node: 'n2', title: 'A' }, { node: 'n3', title: 'B', status: 'blocked' }])
+    await board($, 'moi', [{ node: 'n1', title: 'C' }])
+    world.list = 'ag-1  running  0m  lặng 0m  -  cu-n2\nag-2  running  0m  lặng 0m  -  la-n1'
+    await clock.advance(15_000)
+    await runNa($, 'pause')
+    for (const text of ['Một', 'Hai', 'Ba', 'Bốn', 'Năm']) await runNa($, `add ${text}`)
+    await clock.settle()
+    const ui = await $.ui.mount({ ...PANE, surface } as any)
+    // The running job is open, stacked and without its empty columns.
+    expect(await ui.find({ key: 'column-cu-work' })).toBeDefined()
+    expect(await ui.find({ key: 'column-cu-todo' })).toBe(undefined)
+    expect(await ui.find({ key: 'card-moi-n1' })).toBe(undefined)
+    expect(await ui.find({ key: 'blocked-cu-n3' })).toBeDefined()
+    expect(await ui.find({ key: 'live-la-n1' })).toBeDefined()
+    expect(await ui.find({ key: 'live-cu-n2' })).toBe(undefined)
+    expect(await ui.find({ key: 'row-3' })).toBeDefined()
+    expect(await ui.find({ key: 'row-4' })).toBe(undefined)
+    await ui.press({ key: 'queue-more' })
+    await clock.settle()
+    expect(await ui.find({ key: 'row-5' })).toBeDefined()
+    await ui.unmount()
+  })
+
+test('a refused notice keeps the button, and bad calls are denied', async ($, on) => {
+  const { world, clock } = await setUp($, on)
+  await board($, 'ocr', [{ node: 'n1', title: 'Quét' }])
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'open-ocr-n1' })
+  await clock.settle()
+  await ui.press({ key: 'agents-ocr-n1-more' })
+  await clock.settle()
+  world.refuse = true
+  await ui.press({ key: 'apply-ocr' })
+  await clock.settle()
+  expect(await ui.find({ key: 'apply-ocr' })).toBeDefined()
+  await ui.unmount()
+  expect((await board($, 'ocr', [{ node: '16' }])).deny).toContain('không hợp lệ')
+  expect((await board($, 'khác')).deny).toContain('Chưa có việc')
+})
+
+test('task rules: order, limits and progress', () => {
+  const plan = putTasks(EMPTY_PLAN, 'a', [6, 3, 4, 1, 2, 5].map(node => ({ node })))
+  const job = plan.jobs[0]!
+  const nodes = (of: typeof job, runs: [string, boolean][] = []) =>
+    columnsOf(of, runs.map(([name, isLive]) => ({ name, status: '', isLive }))).map(({ cards }) =>
+      cards.map(({ task }) => task.node),
+    )
+  expect(nodes(job)).toEqual([[4, 5, 6], [], [], []])
+  const moved = putTasks(plan, 'a', [{ node: 4, status: 'passed' }, { node: 2, status: 'passed' }]).jobs[0]!
+  expect(nodes(moved, [['a-n5', true], ['a-n6', false], ['a-n6-r1', true]])).toEqual([[], [5], [6], [4]])
+  const line = (jobs: (typeof job)[], runs: [string, boolean][] = []) =>
+    summariesOf(jobs, runs.map(([name, isLive]) => ({ name, status: '', isLive }))).map(
+      ({ job: { name }, text, isOpen }) => `${name}${isOpen ? '*' : ''} ${text}`,
+    )
+  const done = { ...putTasks(EMPTY_PLAN, 'b', [{ node: 1, status: 'passed' }]).jobs[0]! }
+  expect(line([done, moved])).toEqual(['b xong', 'a* đạt 1/3 · gộp 1/3'])
+  const other = { ...moved, name: 'c' }
+  expect(line([other, moved], [['a-n5', true], ['a-n5-r1', true]])).toEqual([
+    'a* đạt 1/3 · gộp 1/3 · 2 NA đang chạy',
+    'c đạt 1/3 · gộp 1/3',
+  ])
+  expect(stepTask(plan, 'a', 4, 'agents', -5).jobs[0]!.tasks.find(one => one.node === 4)!.agents).toBe(1)
+  expect(stepTask(plan, 'a', 4, 'reviewers', 9).jobs[0]!.tasks.find(one => one.node === 4)!.reviewers).toBe(5)
+
+  const four = job.tasks.find(one => one.node === 4)!
+  const at = (...runs: [string, boolean][]) =>
+    progressOf(job, four, runs.map(([name, isLive]) => ({ name, status: '', isLive }))).text
+  expect(at(['a-n40', true], ['b-n4', true])).toBe(undefined)
+  expect(at(['a-n4-a1', true], ['a-n4-a2', true])).toBe('2 NA')
+  expect(at(['a-n4', false])).toBe('chờ Claude')
+  expect(at(['a-n4', false], ['a-n4-r1', false], ['a-n4-r2', true])).toBe('xong 1/2')
+  // A second round in either order: the first round's reviews no longer count.
+  const rounds: [string, boolean][] = [['a-n4-f1-r1', true], ['a-n4-f1', false], ['a-n4-r1', false], ['a-n4-r2', false]]
+  expect(at(...rounds)).toBe('xong 0/1')
+  expect(at(...rounds.reverse())).toBe('xong 0/1')
+})
+
+test('over ten jobs only finished ones leave, the oldest first', () => {
+  const add = (plan: typeof EMPTY_PLAN, name: string, status: 'todo' | 'passed') =>
+    putTasks(plan, name, [{ node: 1, status }])
+  const names = (plan: typeof EMPTY_PLAN) => plan.jobs.map(job => job.name).join(' ')
+  let plan = add(add(add(EMPTY_PLAN, 'a', 'todo'), 'b', 'passed'), 'c', 'passed')
+  for (const name of ['d', 'e', 'f', 'g', 'h', 'i', 'j']) plan = add(plan, name, 'todo')
+  expect(names(plan)).toBe('j i h g f e d c b a')
+  plan = add(plan, 'k', 'todo')
+  expect(names(plan)).toBe('k j i h g f e d c a')
+  plan = add(add(plan, 'l', 'todo'), 'm', 'passed')
+  expect(names(plan)).toBe('m l k j i h g f e d a')
+})
+
+test('deleting tasks keeps merges as merges, and a passed one needs no notice', () => {
+  const plan = putTasks(EMPTY_PLAN, 'a', [{ node: 1 }, { node: 2, status: 'passed' }, { node: 3 }])
+  const tidy = removeTask(plan, 'a', 2).jobs[0]!
+  expect(tidy.changed).toEqual([])
+  const bare = removeTask(removeTask(plan, 'a', 2), 'a', 3).jobs[0]!
+  expect(bare.changed).toEqual([3])
+  expect(columnsOf(bare, []).every(({ cards }) => cards.length === 0)).toBe(true)
+})
+
+test('each session has its own tasks', async ($, on) => {
+  const { world, clock } = await setUp($, on)
+  const ui = await $.ui.mount(PANE)
+  await board($, 'ocr', [{ node: 'n1', title: 'Nhận chữ' }])
+  await clock.settle()
+  expect(await ui.find({ key: 'card-ocr-n1' })).toBeDefined()
+
+  world.session = 'session-2'
+  await clock.advance(15_000)
+  await clock.settle()
+  expect(await ui.find({ key: 'card-ocr-n1' })).toBe(undefined)
+
+  world.session = 'session-1'
+  await clock.advance(15_000)
+  await clock.settle()
+  expect(await ui.find({ key: 'card-ocr-n1' })).toBeDefined()
+  await ui.unmount()
 })

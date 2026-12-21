@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Board, Mode } from '../types'
+import type { Board, Counts, Idea, Job, Mode, Plan, TaskStatus, View } from '../types'
 import { COLORS, GLYPHS, type Icon, iconSvg, LEAD_PX, ROW_PX, RULE_PX, RULE_SVG } from './look'
 import {
   addIdea,
@@ -11,15 +11,40 @@ import {
   modeContext,
   MODES,
   nextIdea,
+  parseRuns,
   removeIdea,
   setIdea,
   summarizeRuns,
 } from './na'
+import {
+  type Card,
+  BOARD_RULE,
+  boardText,
+  changedText,
+  clearChanged,
+  columnsOf,
+  countsOf,
+  EMPTY_PLAN,
+  LIMITS,
+  nodeOf,
+  otherRuns,
+  putTasks,
+  removeJob,
+  removeTask,
+  STATUSES,
+  stepDefault,
+  stepTask,
+  summariesOf,
+} from './tasks'
 
 const PANE = 'na'
 const POLL_MS = 15_000
 const RETRY_MS = 30_000
 const WAIT_SECONDS = 240
+// The narrowest a column of the task board gets, in cells.
+const COLUMN_MIN = 22
+// Ideas the queue shows until the person asks for all.
+const QUEUE_SHORT = 3
 
 const board = atom({ plugin: 'na-control', key: 'board' } as const, EMPTY_BOARD, {
   shape: 'board-1',
@@ -30,8 +55,16 @@ const relay = atom(
   { shape: 'relay-1' },
 )
 const runs = atom({ plugin: 'na-control', key: 'runs' } as const, [], {
-  shape: 'runs-1',
+  shape: 'runs-2',
 })
+const plan = atom({ plugin: 'na-control', key: 'plan' } as const, EMPTY_PLAN, {
+  shape: 'plan-1',
+})
+const view = atom(
+  { plugin: 'na-control', key: 'view' } as const,
+  { jobs: {}, card: '', isQueueFull: false },
+  { shape: 'view-1' },
+)
 // Messages taken from NA's inbox, which gives each one once: kept until the
 // session has accepted them.
 const inbox = atom({ plugin: 'na-control', key: 'inbox' } as const, [], {
@@ -55,9 +88,34 @@ const show = async ($: Dollar, value: Board) => {
   )
 }
 
+/** Each session has its own tasks; asked every time, since /clear and /resume change the id. */
+const planKey = async ($: Dollar) => `tasks:${await $.session.id()}`
+
+const showPlan = async ($: Dollar, value: Plan) => {
+  if (JSON.stringify(await read($, plan)) !== JSON.stringify(value))
+    await update($, plan, () => value)
+}
+
 const load = async ($: Dollar) => {
   const held = (await $.store.get(await storeKey($))) as Board | undefined
   await show($, held ?? EMPTY_BOARD)
+  const tasks = (await $.store.get(await planKey($))) as Plan | undefined
+  await showPlan($, tasks ?? EMPTY_PLAN)
+}
+
+/** Changes this session's stored tasks. */
+const mutatePlan = async ($: Dollar, change: (value: Plan) => Plan): Promise<Plan> => {
+  const key = await planKey($)
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const held = await $.store.get(key, { isVersioned: true })
+    const next = change((held.value as Plan | undefined) ?? EMPTY_PLAN)
+    const { isSet } = await $.store.set(key, next, { ifVersion: held.version })
+    if (isSet) {
+      await showPlan($, next)
+      return next
+    }
+  }
+  throw new Error('Không ghi được cây task, thử lại.')
 }
 
 /** Changes the stored board; `change` answering undefined leaves it. */
@@ -122,7 +180,7 @@ const flush = async ($: Dollar) => {
       let isRefused = true
       try {
         const sent = await $.prompt.submit({
-          text: `Tin từ NA (kết quả của agent, không phải lời người dùng). Xử lý tiếp theo CLAUDE.md.\n\n${waiting.join('\n\n')}`,
+          text: `Tin từ NA (kết quả của agent, không phải lời người dùng). Xử lý tiếp theo CLAUDE.md. ${BOARD_RULE}\n\n${waiting.join('\n\n')}`,
         })
         isRefused = sent.drop !== undefined
       } finally {
@@ -188,7 +246,7 @@ const poll = async ($: Dollar) => {
   await load($)
   const { exitCode, stdout } = await $.process.run([await aaa($), 'agent', 'list'])
   if (exitCode !== 0) return
-  const lines = summarizeRuns(stdout)
+  const lines = parseRuns(stdout)
   if (JSON.stringify(await read($, runs)) !== JSON.stringify(lines))
     await update($, runs, () => lines)
 }
@@ -208,6 +266,16 @@ const setMode = async ($: Dollar, mode: Mode) => {
 const setPaused = async ($: Dollar, isPaused: boolean) => {
   await mutate($, value => ({ ...value, isPaused }))
   start($, feed($))
+}
+
+/** Tells Claude the counts the person has just set, without waiting for NA. */
+const applyCounts = async ($: Dollar, name: string) => {
+  const value = await read($, plan)
+  const job = value.jobs.find(one => one.name === name)
+  if (!job || job.changed.length === 0) return
+  const { drop } = await $.prompt.submit({ text: changedText(value, job) })
+  if (drop === undefined) await mutatePlan($, held => clearChanged(held, name))
+  else $.ui.toast(`Chưa báo được cho Claude: ${drop}`)
 }
 
 /** Normal mode hands the idea over at once; the other modes queue it. */
@@ -239,6 +307,32 @@ export const register: Register = on => {
           note: { type: 'string', description: 'Khi blocked: câu hỏi cho người dùng' },
         },
         required: ['id', 'status'],
+      },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'task_board',
+      description:
+        'Cây task của một việc giao cho NA, hiện trong pane NA. Gọi với `tasks` ngay khi chia cây xong (cả lá và nút cha) và khi một nút đạt hoặc bị chặn; gọi không có `tasks` để đọc. Trả về số NA làm và số NA review người dùng đặt cho từng lá: gọi trước mỗi lần giao lá hoặc mở review và làm đúng số đó.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          job: { type: 'string', description: 'Tên việc, đúng phần đầu của tên run: "ocr" trong "ocr-n16"' },
+          tasks: {
+            type: 'array',
+            description: 'Các nút cần thêm hoặc cập nhật; nút không nêu thì giữ nguyên',
+            items: {
+              type: 'object',
+              properties: {
+                node: { type: 'string', description: 'Số nút, ví dụ "n16"' },
+                title: { type: 'string', description: 'Mục tiêu của nút, một câu ngắn' },
+                status: { type: 'string', enum: [...STATUSES] },
+              },
+              required: ['node'],
+            },
+          },
+        },
+        required: ['job'],
       },
       isDeferred: false,
     })
@@ -293,6 +387,32 @@ export const register: Register = on => {
       : { deny: `Không có ý tưởng #${id} trong pane NA.` }
   })
 
+  on('tool.run', { tool: 'mcp__na-control__task_board' }, async ($, e) => {
+    const { job, tasks = [] } = e as unknown as {
+      job: string
+      tasks?: { node: string; title?: string; status?: TaskStatus }[]
+    }
+    const name = job.trim()
+    if (name === '') return { deny: 'Thiếu tên việc.' }
+    const changes: { node: number; title?: string; status?: TaskStatus }[] = []
+    for (const { node, title, status } of tasks) {
+      const number = nodeOf(node)
+      if (number === undefined) return { deny: `Số nút không hợp lệ: ${node}. Dùng dạng "n16".` }
+      changes.push({
+        node: number,
+        ...(title === undefined ? {} : { title }),
+        ...(status === undefined ? {} : { status }),
+      })
+    }
+    const after = await mutatePlan($, value =>
+      clearChanged(changes.length > 0 ? putTasks(value, name, changes) : value, name),
+    )
+    if (!after.jobs.some(one => one.name === name))
+      return { deny: `Chưa có việc ${name}. Gọi với tasks để tạo cây.` }
+
+    return { result: boardText(after, name) }
+  })
+
   on('prompt.submit', async ($, e, next) => {
     const { mode } = await read($, board)
     if (mode === 'idle' && isTyped(e)) {
@@ -344,7 +464,7 @@ export const register: Register = on => {
     const Svg = e.surface === 'desktop' && 'Svg' in elements ? elements.Svg : undefined
     const { mode, isPaused, ideas } = await read($, board)
     const link = await read($, relay)
-    const live = await read($, runs)
+    const live = summarizeRuns(await read($, runs))
     const waiting = await read($, inbox)
     const active = ideas.find(idea => idea.status === 'active')
     const queued = ideas.filter(idea => idea.status === 'queued')
@@ -446,7 +566,11 @@ export const register: Register = on => {
     const Svg = e.surface === 'desktop' && 'Svg' in elements ? elements.Svg : undefined
     const { mode, isPaused, ideas } = await read($, board)
     const link = await read($, relay)
-    const live = await read($, runs)
+    const all = await read($, runs)
+    const tasks = await read($, plan)
+    const live = summarizeRuns(otherRuns(tasks.jobs, all))
+    const folds = await read($, view)
+    const fold = (change: (value: View) => View) => start($, update($, view, change))
     const waiting = await read($, inbox)
     const { accent, muted, urgent } = COLORS
 
@@ -500,11 +624,194 @@ export const register: Register = on => {
         <Text color={muted}>{text}</Text>
       </Box>
     )
+    /** One count with its − and +, which stop at the count's limits. */
+    const stepper = (
+      key: string,
+      label: string,
+      kind: keyof Counts,
+      count: number,
+      onStep: (step: number) => void,
+    ) => (
+      <Box key={key} alignItems="center" flexShrink={0} gap={Svg ? 0.5 : 1}>
+        <Text color={muted}>{label}</Text>
+        <Button
+          key={`${key}-less`}
+          plain
+          label="−"
+          dimColor={count <= LIMITS[kind].min}
+          onPress={() => onStep(-1)}
+        />
+        <Text bold>{String(count)}</Text>
+        <Button
+          key={`${key}-more`}
+          plain
+          label="+"
+          dimColor={count >= LIMITS[kind].max}
+          onPress={() => onStep(1)}
+        />
+      </Box>
+    )
+    const tones = { idle: muted, live: accent, blocked: urgent } as const
     const states = {
       queued: { name: 'clock', color: muted, text: 'chờ' },
       active: { name: 'spin', color: accent, text: 'đang làm' },
       blocked: { name: 'alert', color: urgent, text: 'cần bạn quyết' },
     } as const
+    /** A leaf; pressing it shows or hides the steppers of its counts. */
+    const card = (job: Job, { task, progress }: Card) => {
+      const key = `${job.name}-n${task.node}`
+      const group = `card-${key}`.slice(0, 64)
+      const counts = countsOf(tasks, task)
+      const isPassed = task.status === 'passed'
+      const step = (kind: keyof Counts, label: string) =>
+        stepper(`${kind}-${key}`, label, kind, counts[kind], by =>
+          start($, mutatePlan($, value => stepTask(value, job.name, task.node, kind, by))),
+        )
+      const words = (
+        <Box flexDirection="column">
+          <Box justifyContent="space-between" gap={1}>
+            <Text color={muted}>n{task.node}</Text>
+            {progress.text && <Text color={tones[progress.kind]}>{progress.text}</Text>}
+          </Box>
+          <Text>{task.title}</Text>
+          {!isPassed && folds.card !== key && (
+            <Text color={muted}>
+              {`${counts.agents} làm · ${counts.reviewers} review`}
+            </Text>
+          )}
+        </Box>
+      )
+      return (
+        <Box
+          key={`card-${key}`}
+          flexDirection="column"
+          flexShrink={0}
+          borderStyle="round"
+          borderColor={progress.kind === 'idle' ? COLORS.edge : tones[progress.kind]}
+          paddingX={1}
+          hover={{ scope: group, backgroundColor: COLORS.hover }}
+        >
+          <Box gap={1} alignItems="flex-start">
+            <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+              {isPassed ? (
+                words
+              ) : (
+                <Button
+                  key={`open-${key}`}
+                  plain
+                  onPress={() => fold(value => ({ ...value, card: value.card === key ? '' : key }))}
+                >
+                  {words}
+                </Button>
+              )}
+            </Box>
+            {/* Its place is kept, so the words do not move when it appears. */}
+            <Box flexShrink={0} {...(Svg ? { width: 3 } : {})}>
+              <Box {...(Svg ? { display: 'none', hover: { scope: group, display: 'flex' } } : {})}>
+                {tool(`delete-${key}`, 'close', `Xóa n${task.node}`, () =>
+                  start($, mutatePlan($, value => removeTask(value, job.name, task.node))),
+                )}
+              </Box>
+            </Box>
+          </Box>
+          {!isPassed && folds.card === key && (
+            <Box columnGap={1} flexWrap="wrap">
+              {step('agents', 'Làm')}
+              {step('reviewers', 'Review')}
+            </Box>
+          )}
+        </Box>
+      )
+    }
+    /** Equal columns side by side; stacked, without the empty ones, where they do not fit. */
+    const kanban = (job: Job) => {
+      const columns = columnsOf(job, all)
+      // The board's padding and the gaps between columns are not theirs to share.
+      const share = Math.floor((e.props.bodyColumns - 2 - (columns.length - 1)) / columns.length)
+      const isRow = share >= COLUMN_MIN
+      return (
+        <Box
+          flexDirection={isRow ? 'row' : 'column'}
+          alignItems={isRow ? 'flex-start' : 'stretch'}
+          paddingX={1}
+          gap={1}
+        >
+          {columns
+            .filter(({ cards }) => isRow || cards.length > 0)
+            .map(({ id, title, cards }) => (
+              <Box
+                key={`column-${job.name}-${id}`}
+                flexDirection="column"
+                flexShrink={0}
+                gap={Svg ? 0.5 : 0}
+                {...(isRow ? { width: share } : {})}
+              >
+                <Text color={muted}>
+                  <Text bold>{title}</Text> {String(cards.length)}
+                </Text>
+                {cards.map(one => card(job, one))}
+              </Box>
+            ))}
+        </Box>
+      )
+    }
+    const ideaRow = ({ id, text, status, note }: Idea) => {
+      const state = states[status]
+      const again = status === 'active' ? 'Trả lại queue' : 'Chạy ngay'
+      const againKey = `${status === 'active' ? 'requeue' : 'run'}-${id}`
+      const end = status === 'active' ? 'Xong' : 'Xóa'
+      return (
+        <Box
+          key={`row-${id}`}
+          flexDirection="column"
+          backgroundColor={status === 'active' ? COLORS.active : undefined}
+          hover={{ backgroundColor: COLORS.hover }}
+        >
+          <Box alignItems="center">
+            {icon(state.name, state.color, LEAD_PX)}
+            <Box flexGrow={1} flexShrink={1}>
+              <Text>
+                <Text color={muted}>#{id}</Text> {text}
+              </Text>
+            </Box>
+            <Box alignItems="center" flexShrink={0} gap={1} marginLeft={1}>
+              {hint(againKey, again)}
+              {hint(`remove-${id}`, end)}
+              <Text color={state.color}>{state.text}</Text>
+              <Box alignItems="center" gap={Svg ? 0 : 1}>
+                {tool(againKey, status === 'active' ? 'undo' : 'play', again, () =>
+                  start(
+                    $,
+                    status === 'active'
+                      ? mutate($, value => setIdea(value, id, { status: 'queued' }))
+                      : handOver($, id),
+                  ),
+                )}
+                {tool(`remove-${id}`, status === 'active' ? 'check' : 'close', end, () =>
+                  start($, mutate($, value => removeIdea(value, id)).then(() => feed($))),
+                )}
+              </Box>
+            </Box>
+          </Box>
+          {note && (
+            <Box paddingX={1} paddingBottom={0.5}>
+              <Text color={urgent}>{note}</Text>
+            </Box>
+          )}
+        </Box>
+      )
+    }
+    // What waits for the person is listed once, above all else.
+    const blockedIdeas = ideas.filter(idea => idea.status === 'blocked')
+    const blockedTasks = tasks.jobs.flatMap(job =>
+      job.tasks.filter(task => task.status === 'blocked').map(task => ({ job, task })),
+    )
+    const blocked = blockedIdeas.length + blockedTasks.length
+    const queue = [
+      ...ideas.filter(idea => idea.status === 'active'),
+      ...ideas.filter(idea => idea.status === 'queued'),
+    ]
+    const shown = folds.isQueueFull ? queue : queue.slice(0, QUEUE_SHORT)
 
     return (
       <Box flexDirection="column" gap={1}>
@@ -544,73 +851,112 @@ export const register: Register = on => {
             </Box>
           )}
         </Box>
-        <Box flexDirection="column">
-          {heading(`Queue (${ideas.length})`, 'Trạng thái')}
-          {ideas.length === 0 && empty('Bật idle rồi gõ vào ô chat để xếp hàng.')}
-          {ideas.map(({ id, text, status, note }) => {
-            const state = states[status]
-            const again = status === 'active' ? 'Trả lại queue' : 'Chạy ngay'
-            const againKey = `${status === 'active' ? 'requeue' : 'run'}-${id}`
-            const end = status === 'active' ? 'Xong' : 'Xóa'
-            return (
-              <Box
-                key={`row-${id}`}
-                flexDirection="column"
-                backgroundColor={status === 'active' ? COLORS.active : undefined}
-                hover={{ backgroundColor: COLORS.hover }}
-              >
-                <Box alignItems="center">
-                  {icon(state.name, state.color, LEAD_PX)}
-                  <Box flexGrow={1} flexShrink={1}>
-                    <Text>
-                      <Text color={muted}>#{id}</Text> {text}
-                    </Text>
-                  </Box>
-                  <Box alignItems="center" flexShrink={0} gap={1} marginLeft={1}>
-                    {hint(againKey, again)}
-                    {hint(`remove-${id}`, end)}
-                    <Text color={state.color}>{state.text}</Text>
-                    <Box alignItems="center" gap={Svg ? 0 : 1}>
-                      {tool(againKey, status === 'active' ? 'undo' : 'play', again, () =>
-                        start(
-                          $,
-                          status === 'active'
-                            ? mutate($, value => setIdea(value, id, { status: 'queued' }))
-                            : handOver($, id),
-                        ),
-                      )}
-                      {tool(`remove-${id}`, status === 'active' ? 'check' : 'close', end, () =>
-                        start($, mutate($, value => removeIdea(value, id)).then(() => feed($))),
-                      )}
-                    </Box>
-                  </Box>
+        {blocked > 0 && (
+          <Box key="needs-you" flexDirection="column">
+            {heading(`Cần bạn quyết (${blocked})`, 'Trả lời ở ô chat')}
+            {blockedTasks.map(({ job, task }) => (
+              <Box key={`blocked-${job.name}-n${task.node}`} alignItems="center">
+                {icon('alert', urgent, LEAD_PX)}
+                <Box flexGrow={1} flexShrink={1}>
+                  <Text>
+                    <Text color={muted}>
+                      {job.name} · n{task.node}
+                    </Text>{' '}
+                    {task.title}
+                  </Text>
                 </Box>
-                {note && (
-                  <Box paddingX={1} paddingBottom={0.5}>
-                    <Text color={urgent}>{note}</Text>
+              </Box>
+            ))}
+            {blockedIdeas.map(ideaRow)}
+          </Box>
+        )}
+        <Box flexDirection="column">
+          {heading('Task đã chia', `${tasks.jobs.length} việc`)}
+          <Box paddingX={1} gap={2} flexWrap="wrap">
+            <Text color={muted}>Mặc định</Text>
+            {stepper('default-agents', 'NA làm', 'agents', tasks.defaults.agents, step =>
+              start($, mutatePlan($, value => stepDefault(value, 'agents', step))),
+            )}
+            {stepper('default-reviewers', 'NA review', 'reviewers', tasks.defaults.reviewers, step =>
+              start($, mutatePlan($, value => stepDefault(value, 'reviewers', step))),
+            )}
+          </Box>
+          {tasks.jobs.length === 0 && empty('Claude chia việc cho NA thì bảng task hiện ở đây.')}
+          {summariesOf(tasks.jobs, all).map(({ job, text, kind, isOpen: isFirst }) => {
+            const isOpen = folds.jobs[job.name] ?? isFirst
+            return (
+              <Box key={`job-${job.name}`} flexDirection="column" paddingBottom={isOpen ? 1 : 0}>
+                <Box
+                  alignItems="center"
+                  paddingX={1}
+                  gap={1}
+                  hover={{ backgroundColor: COLORS.hover }}
+                >
+                  <Box flexGrow={1} flexShrink={1} columnGap={1} flexWrap="wrap">
+                    <Button
+                      key={`fold-${job.name}`}
+                      plain
+                      label={`${isOpen ? '▾' : '▸'} ${job.name}`}
+                      onPress={() =>
+                        fold(value => ({
+                          ...value,
+                          jobs: { ...value.jobs, [job.name]: !isOpen },
+                        }))
+                      }
+                    />
+                    <Text color={tones[kind]}>{text}</Text>
                   </Box>
-                )}
+                  {job.changed.length > 0 && (
+                    <Button
+                      key={`apply-${job.name}`}
+                      label="Báo Claude áp dụng"
+                      onPress={() => start($, applyCounts($, job.name))}
+                    />
+                  )}
+                  {hint(`drop-${job.name}`, 'Xóa khỏi danh sách')}
+                  {tool(`drop-${job.name}`, 'close', 'Xóa khỏi danh sách', () =>
+                    start($, mutatePlan($, value => removeJob(value, job.name))),
+                  )}
+                </Box>
+                {isOpen && kanban(job)}
               </Box>
             )
           })}
         </Box>
+        {live.length > 0 && (
+          <Box flexDirection="column">
+            {heading(`NA khác đang chạy, mọi phiên (${live.length})`, 'Tiến độ')}
+            {live.slice(0, 20).map(line => {
+              const [name, progress = ''] = line.split(' · ')
+              return (
+                <Box key={`live-${name}`} alignItems="center" hover={{ backgroundColor: COLORS.hover }}>
+                  {icon('spin', accent, LEAD_PX)}
+                  <Box flexGrow={1} flexShrink={1} overflow="hidden">
+                    <Text wrap="truncate-end">{name}</Text>
+                  </Box>
+                  <Box flexShrink={0} marginLeft={1} paddingRight={1}>
+                    <Text color={muted}>{progress}</Text>
+                  </Box>
+                </Box>
+              )
+            })}
+          </Box>
+        )}
         <Box flexDirection="column">
-          {heading(`NA đang chạy (${live.length})`, 'Tiến độ')}
-          {live.length === 0 && empty('Không có run nào.')}
-          {live.slice(0, 20).map(line => {
-            const [name, progress = ''] = line.split(' · ')
-            return (
-              <Box key={`live-${name}`} alignItems="center" hover={{ backgroundColor: COLORS.hover }}>
-                {icon('spin', accent, LEAD_PX)}
-                <Box flexGrow={1} flexShrink={1} overflow="hidden">
-                  <Text wrap="truncate-end">{name}</Text>
-                </Box>
-                <Box flexShrink={0} marginLeft={1} paddingRight={1}>
-                  <Text color={muted}>{progress}</Text>
-                </Box>
-              </Box>
-            )
-          })}
+          {heading(`Queue (${queue.length})`, 'Trạng thái')}
+          {queue.length === 0 && empty('Bật idle rồi gõ vào ô chat để xếp hàng.')}
+          {shown.map(ideaRow)}
+          {queue.length > QUEUE_SHORT && (
+            <Box paddingX={1}>
+              <Button
+                key="queue-more"
+                plain
+                dimColor
+                label={folds.isQueueFull ? 'Thu gọn' : `Xem thêm ${queue.length - QUEUE_SHORT}`}
+                onPress={() => fold(value => ({ ...value, isQueueFull: !value.isQueueFull }))}
+              />
+            </Box>
+          )}
         </Box>
       </Box>
     )

@@ -1,4 +1,5 @@
-import type { Board, Idea, Mode } from '../types'
+import type { Board, Idea, Mode, Run } from '../types'
+import { BOARD_RULE } from './tasks'
 
 export const MODES = ['claude', 'normal', 'idle'] as const satisfies readonly Mode[]
 
@@ -9,7 +10,7 @@ export const EMPTY_BOARD: Board = {
   ideas: [],
 }
 
-const FINISHED = new Set(['done', 'failed', 'cancelled', 'canceled', 'stopped'])
+const FINISHED = new Set(['done', 'failed', 'cancelled', 'canceled', 'stopped', 'incomplete'])
 
 export const addIdea = (board: Board, text: string): Board => ({
   ...board,
@@ -64,7 +65,7 @@ export const modeContext = (mode: Mode, isOwn: boolean): string => {
   if (!isOwn) return now
   return mode === 'claude'
     ? `${now} Claude tự xử lý tin này, không giao việc mới cho NA. Cây NA đang chạy dở vẫn theo quy trình.`
-    : `${now} Tự động làm việc trong tin này theo quy trình NA trong CLAUDE.md, priority "${mode}", không cần hỏi lại có dùng NA không.`
+    : `${now} Tự động làm việc trong tin này theo quy trình NA trong CLAUDE.md, priority "${mode}", không cần hỏi lại có dùng NA không. ${BOARD_RULE}`
 }
 
 export const ideaPrompt = (idea: Idea, mode: Mode): string =>
@@ -75,23 +76,32 @@ export const ideaPrompt = (idea: Idea, mode: Mode): string =>
     '',
     mode === 'claude'
       ? 'Claude tự làm, không giao NA.'
-      : `Làm theo quy trình NA trong CLAUDE.md: spec ngắn, chia cây, giao lá cho NA với priority "${mode}".`,
+      : `Làm theo quy trình NA trong CLAUDE.md: spec ngắn, chia cây, giao lá cho NA với priority "${mode}". ${BOARD_RULE}`,
     `Xong hết thì gọi tool idea_done của na-control với id ${idea.id}, status "done"; cần người dùng quyết thì status "blocked" kèm note.`,
   ].join('\n')
 
-/**
- * One line per unfinished task from `aaa agent list`, a task's reviewers
- * (`<task>-r1` to `-r5`) counted together.
- */
-export const summarizeRuns = (stdout: string): string[] => {
-  const lines: string[] = []
-  const reviews = new Map<string, { done: number; live: number }>()
+/** The runs in `aaa agent list`, newest first; of one name, the newest. */
+export const parseRuns = (stdout: string): Run[] => {
+  const runs = new Map<string, Run>()
   for (const line of stdout.split('\n')) {
     const cells = line.trim().split(/\s{2,}/)
     const [id, status] = cells
     if (!id?.startsWith('ag-') || status === undefined) continue
     const name = cells.length > 5 ? cells.slice(5).join(' ') : id
-    const isLive = !FINISHED.has(status)
+    if (!runs.has(name)) runs.set(name, { name, status, isLive: !FINISHED.has(status) })
+  }
+
+  return [...runs.values()]
+}
+
+/**
+ * One line per unfinished run, a task's reviewers (`<task>-r1` to `-r5`)
+ * counted together.
+ */
+export const summarizeRuns = (runs: Run[]): string[] => {
+  const lines: string[] = []
+  const reviews = new Map<string, { done: number; live: number }>()
+  for (const { name, status, isLive } of runs) {
     const review = /^(.+)-r[1-5]$/.exec(name)
     if (review?.[1] !== undefined) {
       const count = reviews.get(review[1]) ?? { done: 0, live: 0 }

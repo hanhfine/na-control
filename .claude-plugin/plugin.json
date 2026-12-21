@@ -1,6 +1,6 @@
 {
   "name": "na-control",
-  "version": "0.2.0",
-  "description": "Đổi mode NA (claude/normal/idle), giữ queue ý tưởng và chuyển kết quả NA về phiên Claude",
+  "version": "0.3.0",
+  "description": "Đổi mode NA (claude/normal/idle), giữ queue ý tưởng, chỉnh số NA cho từng task và chuyển kết quả NA về phiên Claude",
   "types": "./types/index.d.ts"
 }

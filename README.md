@@ -41,6 +41,34 @@ Nút **Tạm dừng** giữ queue lại, nút **Queue** mở pane danh sách. Qu
 /na [claude|normal|idle|pause|resume|add <ý tưởng>]
 ```
 
+### Bảng task và số NA
+
+Pane NA xếp từ trên xuống: **Cần bạn quyết** (chỉ hiện khi có), **Task đã chia**, NA khác đang chạy, rồi **Queue** (3 ý đầu, bấm **Xem thêm** để hiện hết).
+
+Mỗi việc là một dòng tiến độ, ví dụ `đạt 3/7 · gộp 1/6 · 4 NA đang chạy`. Bấm tên việc để mở hoặc đóng bảng kanban của nó. Việc đang chạy tự mở; không có việc nào chạy thì việc mới nhất chưa xong mở. Bảng chỉ có task lá:
+
+| Cột | Gồm |
+|---|---|
+| Chờ làm | task chưa giao |
+| Đang làm | có NA đang làm hoặc đang sửa |
+| Review | NA đang review, đang chờ Claude, hoặc cần bạn quyết (viền đỏ) |
+| Đạt | Claude đã xác nhận đạt |
+
+Thẻ tự chuyển cột theo run NA và báo cáo của Claude, không kéo thả được. Nút gộp do Claude làm nên không có thẻ, chỉ đếm ở số "gộp". Pane hẹp thì các cột xếp chồng và cột trống được ẩn.
+
+Thẻ chưa đạt ghi số NA, ví dụ `1 làm · 5 review`. Bấm vào thẻ để hiện hai bộ nút − / +:
+
+- **Làm** (1 đến 8): nhiều hơn 1 thì Claude tách lá thành từng ấy phần độc lập. Lá không tách được đủ thì Claude giao ít hơn và nói rõ.
+- **Review** (0 đến 5): ít hơn 5 thì các reviewer chia nhau đủ 5 mục soát; 0 thì Claude tự soát.
+
+Di chuột vào thẻ thì hiện nút **×** để xóa task khỏi bảng (trên terminal nút luôn hiện). Xóa task chưa đạt nghĩa là không làm task đó nữa: bấm **Báo Claude áp dụng** để Claude biết ngay, không thì Claude thấy ở lần đọc bảng kế tiếp. Run đang chạy không bị dừng. Muốn lấy lại thì nhắn Claude thêm lại task.
+
+Dòng **Mặc định** áp dụng cho mọi lá chưa chỉnh riêng (ban đầu 1 NA làm, 5 NA review). Claude đọc các số này trước mỗi lần giao việc hoặc mở review. Muốn Claude nhận ngay thì bấm **Báo Claude áp dụng**. Run đang chạy không bị dừng.
+
+Việc đã xong vẫn nằm trong pane. Khi có hơn 10 việc thì việc xong cũ nhất được bỏ đi; việc chưa xong luôn được giữ, tới khi bạn bấm ×.
+
+Mỗi phiên Claude có bảng task và số mặc định riêng: đổi phiên thì bảng đổi theo. Mode và queue dùng chung cho các phiên cùng project. Mục **NA khác đang chạy, mọi phiên** gồm cả run của phiên khác, vì `aaa agent list` không cho biết run thuộc phiên nào.
+
 ## Quy trình trong CLAUDE.md
 
 Mod nhắc Claude làm "theo quy trình NA trong CLAUDE.md", nên project cần có quy trình đó. Mẫu ngắn:
@@ -51,7 +79,8 @@ Mod nhắc Claude làm "theo quy trình NA trong CLAUDE.md", nên project cần 
 - Mode `claude`: Claude tự trả lời và tự làm, không giao NA. Mode `normal`, `idle`: tự động theo quy trình dưới đây.
 - Claude viết spec, chia việc thành cây, gộp kết quả. NA làm từng lá và review.
 - Context của NA là 32k token: mỗi lá có một mục tiêu và dùng khoảng 20k token trở xuống.
-- Tên run là `<việc>-n16`; 5 reviewer của lá đó là `<việc>-n16-r1` đến `-r5`.
+- Chia cây xong thì gọi tool `task_board`; gọi lại trước mỗi lần giao lá hoặc mở review và làm đúng số NA nó trả về. Nút đạt thì cập nhật `status: "passed"`.
+- Tên run là `<việc>-n16` (nhiều NA một lá: `<việc>-n16-a1`, `-a2`…); reviewer là `<việc>-n16-r1`, `-r2`…, mặc định 5.
 - Chỉ gộp nút cha khi cả hai con đều đạt.
 - `priority` theo mode NA hiện tại. Giao xong thì kết thúc lượt, mod chuyển tin NA về phiên.
 - Xong một ý tưởng từ queue thì gọi `idea_done` với `status: "done"`; cần người dùng quyết thì `status: "blocked"` kèm câu hỏi.
