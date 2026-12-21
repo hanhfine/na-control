@@ -1,0 +1,5 @@
+{
+  "name": "na-control",
+  "owner": { "name": "hanhfine" },
+  "plugins": [{ "name": "na-control", "source": "./" }]
+}

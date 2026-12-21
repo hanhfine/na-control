@@ -1,0 +1,96 @@
+import type { Board, Idea, Mode } from '../types'
+
+export const EMPTY_BOARD: Board = {
+  mode: 'normal',
+  isPaused: false,
+  nextId: 1,
+  ideas: [],
+}
+
+const FINISHED = new Set(['done', 'failed', 'cancelled', 'canceled', 'stopped'])
+
+export const addIdea = (board: Board, text: string): Board => ({
+  ...board,
+  nextId: board.nextId + 1,
+  ideas: [...board.ideas, { id: board.nextId, text, status: 'queued' }],
+})
+
+export const setIdea = (
+  board: Board,
+  id: number,
+  change: Pick<Idea, 'status' | 'note'>,
+): Board => ({
+  ...board,
+  ideas: board.ideas.map(idea =>
+    idea.id === id ? { id, text: idea.text, ...change } : idea,
+  ),
+})
+
+export const removeIdea = (board: Board, id: number): Board => ({
+  ...board,
+  ideas: board.ideas.filter(idea => idea.id !== id),
+})
+
+/**
+ * Whether a prompt is the person's own message, which idle mode queues. A slash
+ * command runs, and an event the desktop app sends as the host's turn passes.
+ */
+export const isTyped = (prompt: {
+  text: string
+  command?: unknown
+  isMeta?: true
+  origin: { kind: string }
+}): boolean =>
+  ['composer', 'bridge', 'sdk'].includes(prompt.origin.kind) &&
+  prompt.command === undefined &&
+  !prompt.isMeta &&
+  !/^\s*($|\/|<[a-z-]+-event\b)/.test(
+    prompt.text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, ''),
+  )
+
+/** The idea to hand over by itself: idle mode only, one at a time. */
+export const nextIdea = (board: Board): Idea | undefined =>
+  board.mode === 'idle' &&
+  !board.isPaused &&
+  !board.ideas.some(idea => idea.status === 'active')
+    ? board.ideas.find(idea => idea.status === 'queued')
+    : undefined
+
+export const ideaPrompt = (idea: Idea, mode: Mode): string =>
+  [
+    `Ý tưởng #${idea.id} người dùng gõ vào ô chat, lấy từ queue NA (mode ${mode}):`,
+    '',
+    idea.text,
+    '',
+    `Làm theo quy trình NA trong CLAUDE.md: spec ngắn, chia cây, giao lá cho NA với priority "${mode}".`,
+    `Xong tới nút gốc thì gọi tool idea_done của na-control với id ${idea.id}, status "done"; cần người dùng quyết thì status "blocked" kèm note.`,
+  ].join('\n')
+
+/**
+ * One line per unfinished task from `aaa agent list`, a task's reviewers
+ * (`<task>-r1` to `-r5`) counted together.
+ */
+export const summarizeRuns = (stdout: string): string[] => {
+  const lines: string[] = []
+  const reviews = new Map<string, { done: number; live: number }>()
+  for (const line of stdout.split('\n')) {
+    const cells = line.trim().split(/\s{2,}/)
+    const [id, status] = cells
+    if (!id?.startsWith('ag-') || status === undefined) continue
+    const name = cells.length > 5 ? cells.slice(5).join(' ') : id
+    const isLive = !FINISHED.has(status)
+    const review = /^(.+)-r[1-5]$/.exec(name)
+    if (review?.[1] !== undefined) {
+      const count = reviews.get(review[1]) ?? { done: 0, live: 0 }
+      if (isLive) count.live += 1
+      else count.done += 1
+      reviews.set(review[1], count)
+    } else if (isLive) {
+      lines.push(`${name} · ${status}`)
+    }
+  }
+  for (const [task, { done, live }] of reviews)
+    if (live > 0) lines.push(`${task} · review ${done}/${done + live}`)
+
+  return lines
+}
