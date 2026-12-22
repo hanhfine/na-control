@@ -48,13 +48,13 @@ type Folder = {
 | `nested-repo`, `large-ignored-files`, `unmerged-parent` | có |
 | `recent-activity`, `unmerged-recent`, `not-started`, `job-open`, `blocked-job`, `no-board-recent` | không |
 
-`keepReason` dừng ở lý do đầu tiên, nên không suy ra `lock` từ `reason` được: một thư mục `recent-activity` vẫn có thể chứa repo lồng. Tách phần khoá thành hàm `lockReason`; `keepReason` gọi nó rồi mới xét các mốc chờ. Thứ tự lý do của bản 0.5.0 có thể đổi khi một thư mục có nhiều lý do; tập thư mục được xoá không đổi. Thư mục cha chưa gộp luôn có `lock` là `unmerged-parent`, kể cả khi vừa có hoạt động.
+`keepReason` dừng ở lý do đầu tiên, nên không suy ra `lock` từ `reason` được: một thư mục `recent-activity` vẫn có thể chứa repo lồng. Hàm mới `lockReason` xét đủ mọi mã khoá, độc lập với `keepReason`; hai hàm dùng chung các phép kiểm. `keepReason` giữ nguyên thứ tự của bản 0.5.0, chỉ thêm `pinned` ở đầu. Thư mục cha chưa gộp luôn có `lock` là `unmerged-parent`, dù `reason` có thể là `job-open`. Khi liệt kê, `reason` là null mà `lock` khác null thì `reason` lấy theo `lock`.
 
 Khi liệt kê, thư mục con chưa bị xoá luôn giữ thư mục cha, kể cả khi con đã sẵn sàng dọn.
 
 ### Xoá tay
 
-`--remove` lấy khoá dọn, tìm lại thư mục từ đầu, kiểm tra cả đường dẫn lẫn nhánh khớp, tính lại `lockReason`, rồi gọi `removeCandidate`. Vì vậy nó vẫn lưu phần chưa gộp vào `refs/na-cleaned`, chép tệp ngoài git sang `~/.alf/aaa/na-cleaned`, và giữ nhánh của thư mục cha.
+`--remove` lấy khoá dọn, tìm lại thư mục từ đầu, kiểm tra cả đường dẫn lẫn nhánh khớp, tính lại `lockReason`, rồi gọi `removeCandidate`. Vì vậy nó vẫn lưu phần chưa gộp vào `refs/na-cleaned`, ghi `na-parents.json` để còn nhận ra thư mục cha, chép tệp ngoài git sang `~/.alf/aaa/na-cleaned`, và giữ nhánh của thư mục cha.
 
 - Không tìm thấy thư mục: `kept` với mã `not-found`. Script không bao giờ xoá đường dẫn không nằm trong danh sách nó tự tìm ra.
 - Khoá dọn đang bận: `{ busy: true }`, pane báo "Đang dọn, thử lại sau".
