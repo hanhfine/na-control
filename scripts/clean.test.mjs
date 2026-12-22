@@ -25,7 +25,7 @@ const setUp = t => {
     JSON.stringify({ id, status: 'done', repo, updated: new Date().toISOString(), ...rest }));
   const ext = (hex, status = 'done', from = repo) => {
     const dir = from + '-ext-' + hex;
-    git(repo, 'worktree', 'add', '-qb', 'ext/ag-' + hex, dir);
+    git(from, 'worktree', 'add', '-qb', 'ext/ag-' + hex, dir);
     record('ag-' + hex, { status, worktree: dir, cwd: dir });
     return dir;
   };
@@ -39,8 +39,20 @@ const setUp = t => {
     fs.writeFileSync(path.join(dir, file), text);
     git(dir, 'add', '-A'); git(dir, 'commit', '-qm', file);
   };
-  const run = (hours, rest = {}) => clean({ agentsDir: agents, now: Date.now() + hours * HOUR, ...rest });
-  return { root, repo, agents, record, ext, na, commit, run };
+  const store = path.join(root, 'store');
+  /** Puts `việc` on the board of session `s`: { node: status }. */
+  const board = nodes => {
+    fs.mkdirSync(store, { recursive: true });
+    fs.writeFileSync(path.join(store, 'na-control_x.json'), JSON.stringify({ 'cleaned-at': 1, 'tasks:s': { jobs: [
+      { name: 'việc', tasks: Object.entries(nodes).map(([node, status]) => ({ node: Number(node), status })) }] } }));
+  };
+  const linked = (name, branch, from) => {
+    const dir = path.join(root, name);
+    git(repo, 'worktree', 'add', '-qb', branch, dir, from);
+    return dir;
+  };
+  const run = (hours, rest = {}) => clean({ agentsDir: agents, storeDir: store, now: Date.now() + hours * HOUR, ...rest });
+  return { root, repo, agents, store, record, ext, na, commit, board, linked, run };
 };
 const HEX = '0123456789ab';
 const why = out => out.kept.map(k => k.reason);
@@ -119,6 +131,74 @@ test('other worktrees and the main tree are left alone', t => {
   assert.equal(git(w.repo, 'worktree', 'list').split('\n').length, 4);
 });
 
+test('a node Claude has not passed keeps its folder a day, a blocked one for good', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  w.record('ag-' + HEX, { worktree: dir, session: 's', name: 'việc-n4-f1' });
+  w.board({ 4: 'todo', 5: 'passed' });
+  assert.deepEqual(why(w.run(1)), ['job-open']);
+  w.board({ 4: 'blocked' });
+  assert.deepEqual(why(w.run(48)), ['blocked-job']);
+  w.board({ 4: 'passed', 5: 'todo' });
+  assert.deepEqual(w.run(1).removed.map(r => r.path), [dir]);
+});
+
+/** A folder of any name, a node folder cut from it, and the run's own folder. */
+const tree = w => {
+  const parent = w.linked('gộp-chung', 'moc/gộp', 'main');
+  w.commit(parent, 'spec.md', 'spec\n');
+  const node = w.linked('na-việc-n4', 'na/việc-n4', 'moc/gộp');
+  const own = w.ext(HEX, 'done', node);
+  w.record('ag-' + HEX, { worktree: own, repo: node, origCwd: node, cwd: own, session: 's', name: 'việc-n4' });
+  w.commit(own, 'b.txt', 'b\n');
+  git(node, 'merge', '-q', '--ff-only', 'ext/ag-' + HEX);
+  git(parent, 'merge', '-q', '--ff-only', 'na/việc-n4');
+  return { parent, node, own };
+};
+
+test('the parent folder goes once its whole job passed and it is merged, and its branch stays', t => {
+  const w = setUp(t); const { parent, node, own } = tree(w);
+  w.board({ 1: 'todo', 4: 'passed' });
+  const first = w.run(1);
+  assert.deepEqual(first.removed.map(r => r.path), [own, node]);
+  assert.deepEqual(first.kept, [{ path: parent, reason: 'job-open' }]);
+  // The folders of the runs are gone: the link is held on disk.
+  w.board({ 1: 'passed', 4: 'passed' });
+  assert.deepEqual(why(w.run(400)), ['unmerged-parent']);
+  git(w.repo, 'merge', '-q', '--ff-only', 'moc/gộp');
+  fs.writeFileSync(path.join(parent, 'mới.txt'), 'x');
+  assert.deepEqual(why(w.run(400)), ['unmerged-parent']);
+  fs.rmSync(path.join(parent, 'mới.txt'));
+  assert.deepEqual(why(w.run(1, { commands: ['/Applications/Unity -projectPath ' + parent + ' -x'] })), ['process-args']);
+  assert.deepEqual(w.run(1, { commands: ['vim ' + parent + '-2/a'] }).removed, [{ path: parent, backup: null, saved: null }]);
+  assert.equal(git(w.repo, 'branch', '--list', 'moc/*', '--format=%(refname:short)'), 'moc/gộp');
+  assert.deepEqual(w.run(1), { removed: [], kept: [] });
+});
+
+test('all three levels go in one run, the parent last; with no board it waits a day', t => {
+  const w = setUp(t); const { parent, node, own } = tree(w);
+  git(w.repo, 'merge', '-q', '--ff-only', 'moc/gộp');
+  assert.deepEqual(w.run(1, { dryRun: true }).kept, [{ path: parent, reason: 'no-board-recent' }]);
+  assert.equal(fs.existsSync(path.join(w.agents, '..', 'na-parents.json')), false);
+  assert.deepEqual(w.run(25).removed.map(r => r.path), [own, node, parent]);
+});
+
+test('a folder no run is tied to is left alone, merged or not', t => {
+  const w = setUp(t); tree(w);
+  const mine = w.linked('của-tôi', 'feat/mine', 'main');
+  const later = w.linked('sau', 'feat/later', 'moc/gộp');
+  w.commit(mine, 'm.txt', 'm\n'); git(w.repo, 'merge', '-q', '--no-edit', 'feat/mine');
+  const out = w.run(400);
+  assert.equal(fs.existsSync(mine) && fs.existsSync(later), true);
+  assert.equal([...out.removed, ...out.kept].some(r => r.path === mine || r.path === later), false);
+});
+
+test('a broken store removes nothing', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  w.board({}); fs.writeFileSync(path.join(w.store, 'na-control_x.json'), '{');
+  assert.throws(() => w.run(48), /bad store/);
+  assert.equal(fs.existsSync(dir), true);
+});
+
 test('a dry run changes nothing', t => {
   const w = setUp(t); const dir = w.ext(HEX); w.commit(dir, 'b.txt', 'b\n');
   const before = git(w.repo, 'for-each-ref');
@@ -168,7 +248,7 @@ test('a broken record or a run of another cleaner removes nothing', t => {
   const w = setUp(t); const dir = w.ext(HEX);
   const lock = path.join(w.agents, '..', 'clean.lock');
   fs.mkdirSync(lock);
-  assert.equal(clean({ agentsDir: w.agents }).busy, true);
+  assert.equal(clean({ agentsDir: w.agents, storeDir: w.store }).busy, true);
   assert.equal(fs.existsSync(lock), true);
   fs.rmdirSync(lock);
   fs.writeFileSync(path.join(w.agents, 'ag-bad.json'), '{');

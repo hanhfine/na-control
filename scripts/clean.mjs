@@ -9,7 +9,6 @@ import { fileURLToPath } from 'node:url';
 const DONE = new Set(['done', 'failed', 'cancelled', 'canceled', 'stopped', 'incomplete']);
 // Markers inside a worktree git dir meaning an operation is in progress.
 const IN_PROGRESS = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD'];
-const A_RE = /-ext-([0-9a-f]{12})$/;
 const THIRTY_MIN = 30 * 60 * 1000;
 const ONE_DAY = 24 * 60 * 60 * 1000;
 const LOCK_MS = 10 * 60 * 1000;
@@ -68,38 +67,107 @@ function listWorktrees(cwd) {
   return res;
 }
 
-// Candidates: A) "-ext-<hex>" dir + branch "ext/ag-<hex>" + matching record;
-// B) "na-" dir with branch "na/...". First entry of each list is the main tree.
-function discover(records) {
+// The task boards the mod keeps, by session: { name, tasks: [{ node, status }] }[].
+export function readBoards(dir) {
+  const boards = new Map();
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return boards; }
+  const files = names.filter(n => n.startsWith('na-control') && n.endsWith('.json')).map(n => path.join(dir, n));
+  files.sort((a, b) => fs.statSync(a).mtimeMs - fs.statSync(b).mtimeMs); // the newest wins
+  for (const f of files) {
+    let held;
+    try { held = JSON.parse(fs.readFileSync(f, 'utf8')); }
+    catch (e) { throw new Error('bad store ' + f + ': ' + e.message); }
+    for (const [key, plan] of Object.entries(held)) {
+      if (key.startsWith('tasks:') && Array.isArray(plan?.jobs)) boards.set(key.slice(6), plan.jobs);
+    }
+  }
+  return boards;
+}
+
+// What the boards say of these runs: 'passed' once Claude has reviewed and
+// accepted each node, 'unknown' when a run is on no board. `whole` asks for
+// every node of the job, not only those the runs worked on.
+function jobState(boards, runs, whole) {
+  let isUnknown = runs.length === 0, isOpen = false;
+  for (const r of runs) {
+    const m = /^(.+)-n(\d+)(?=-|$)/.exec(r.name || '');
+    // A resumed session has a new id, so the job's name alone is tried next.
+    const job = m && [boards.get(r.session) ?? [], ...[...boards.values()].reverse()].flat().find(j => j.name === m[1]);
+    const tasks = job ? job.tasks.filter(t => whole || t.node === Number(m[2])) : [];
+    if (tasks.length === 0) isUnknown = true;
+    if (tasks.some(t => t.status === 'blocked')) return 'blocked';
+    if (tasks.some(t => t.status !== 'passed')) isOpen = true;
+  }
+  return isOpen ? 'open' : isUnknown ? 'unknown' : 'passed';
+}
+
+// Folders the work of NA was merged in, by path: { branch, runs }. Kept on
+// disk, as the link is lost once the folders of the runs are gone.
+function readParents(file) {
+  if (!fs.existsSync(file)) return {};
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) { throw new Error('bad file ' + file + ': ' + e.message); }
+}
+function writeParents(file, parents) {
+  fs.writeFileSync(file + '.tmp', JSON.stringify(parents));
+  fs.renameSync(file + '.tmp', file);
+}
+
+// The local branch a branch was cut from, as its reflog tells.
+function cutFrom(cwd, branch) {
+  const log = tryGit(cwd, ['reflog', 'show', '--format=%gs', 'refs/heads/' + branch, '--']);
+  const m = /^branch: Created from (?:refs\/heads\/)?(.+)$/.exec((log || '').trim().split('\n').pop());
+  return m && m[1] !== 'HEAD' && m[1] !== branch ? m[1] : null;
+}
+
+// Candidates, by what was done in them and not by their names:
+// run: the folder a run was given; node: one Claude made for a node ("na-" with
+// a branch "na/..."); parent: any other that runs started from, or that the
+// branch of such a folder was cut from. The first of each list is the main tree.
+function discover(records, known) {
   const commons = new Map(); // commonDir -> worktree entries
-  const seen = new Set();
-  for (const r of records) {
-    if (!r.repo || !fs.existsSync(r.repo)) continue;
-    const cd = tryGit(r.repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const asked = new Set();
+  for (const dir of [...records.map(r => r.repo), ...Object.keys(known)]) {
+    if (!dir || asked.has(dir) || !fs.existsSync(dir)) continue;
+    asked.add(dir);
+    const cd = tryGit(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
     if (cd === null) continue;
     const key = rp(cd.trim());
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (commons.has(key)) continue;
     const wts = listWorktrees(key);
     if (wts) commons.set(key, wts);
   }
   const cands = [];
   for (const wts of commons.values()) {
-    for (let i = 1; i < wts.length; i++) { // i=0 is the main tree, never touched
-      const w = wts[i];
-      const p = rp(w.path);
-      const m = A_RE.exec(path.basename(p));
-      if (m && w.branch === 'ext/ag-' + m[1] &&
-          records.some(r => r.id === 'ag-' + m[1] && r.worktree && rp(r.worktree) === p)) {
-        cands.push({ path: p, main: wts[0].path, kind: 'A', branch: w.branch, entry: w });
-      } else if (path.basename(p).startsWith('na-') && (w.branch || '').startsWith('na/')) {
-        cands.push({ path: p, main: wts[0].path, kind: 'B', branch: w.branch, entry: w });
+    const linked = wts.slice(1).filter(w => w.branch).map(w => ({ path: rp(w.path), main: wts[0].path, mainBranch: wts[0].branch, branch: w.branch, entry: w, runs: [], from: null }));
+    for (const c of linked) {
+      const own = records.find(r => r.worktree && rp(r.worktree) === c.path && 'ext/' + r.id === c.branch);
+      if (own) { c.kind = 'run'; c.runs = [own]; c.startedIn = own.origCwd || own.repo; continue; }
+      c.runs = records.filter(r => r.worktree && rp(r.worktree) !== c.path && [r.origCwd, r.repo].some(f => f && inside(rp(f), c.path)));
+      if (fs.existsSync(c.path)) c.from = cutFrom(c.path, c.branch);
+      if (known[c.path]?.branch === c.branch) c.runs = [...c.runs, ...known[c.path].runs];
+      c.kind = path.basename(c.path).startsWith('na-') && c.branch.startsWith('na/') ? 'node' : 'parent';
+    }
+    // Runs count for the folder theirs was cut from too, and on up.
+    for (const c of linked) {
+      const seen = new Set([c]);
+      for (let up = c; up.from !== null;) {
+        const next = linked.find(o => o.kind !== 'run' && o.branch === up.from);
+        if (!next || seen.has(next)) break;
+        seen.add(next);
+        next.runs = [...next.runs, ...c.runs];
+        up = next;
       }
     }
+    for (const c of linked) {
+      if (c.kind !== 'run') c.children = linked.filter(o => o !== c && (o.from === c.branch || o.path.startsWith(c.path + '-ext-') || (o.startedIn && inside(rp(o.startedIn), c.path)))).map(o => o.path);
+      const byKey = new Map(c.runs.map(r => [r.session + ' ' + r.name, { session: r.session, name: r.name }]));
+      c.runs = [...byKey.values()];
+    }
+    cands.push(...linked.filter(c => c.kind !== 'parent' || c.runs.length > 0));
   }
-  // A before B: a B parent whose child is an A removed this run must still go.
-  cands.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'A' ? -1 : 1));
-  return { cands, all: [...commons.values()].flat() };
+  return cands;
 }
 
 function runningInside(records, dir) {
@@ -125,14 +193,22 @@ function statusEntries(wt) {
   return res;
 }
 
+// Where work of a folder must have gone to count as merged. A parent has its
+// own children on branches that hold all it has, so only those above it count.
+function isTarget(c, b) {
+  if (b.startsWith('ext/')) return false;
+  if (b === c.from) return true;
+  if (c.kind === 'parent') return b === c.mainBranch || b === 'main' || b === 'master';
+  return c.kind === 'run' || !b.startsWith('na/');
+}
+
 // Merged = HEAD is contained in some target branch AND every uncommitted change
 // already exists in that branch's history (or the deleted path is gone there).
 function isMerged(c, entries) {
   const head = tryGit(c.path, ['rev-parse', 'HEAD']);
   if (head === null) return false;
   const branches = (tryGit(c.path, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']) || '')
-    .split('\n').map(s => s.trim()).filter(Boolean)
-    .filter(b => !b.startsWith('ext/') && (c.kind === 'A' || !b.startsWith('na/')));
+    .split('\n').map(s => s.trim()).filter(b => b && b !== c.branch && isTarget(c, b));
   for (const b of branches) {
     if (tryGit(c.path, ['merge-base', '--is-ancestor', head.trim(), 'refs/heads/' + b]) === null) continue;
     let ok = true;
@@ -259,30 +335,50 @@ function acquireLock(lockDir, now) {
   return false;
 }
 
-// Main entry. opts: { now, procs (process cwd list), agentsDir, dryRun }.
+// Main entry. opts: { now, procs (process cwd list), commands (their
+// command lines), agentsDir, storeDir, dryRun }.
 export function clean(opts = {}) {
   const now = opts.now ?? Date.now();
   const procs = opts.procs ?? [];
   const agentsDir = opts.agentsDir ?? process.env.NA_AGENTS_DIR ??
     path.join(os.homedir(), '.alf', 'aaa', 'external-agents');
+  const storeDir = opts.storeDir ??
+    path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'plugins', 'store');
+  const parentsFile = path.join(agentsDir, '..', 'na-parents.json');
   const lockDir = path.join(agentsDir, '..', 'clean.lock');
   if (!acquireLock(lockDir, now)) return { removed: [], kept: [], busy: true };
   try {
     const records = readRecords(agentsDir); // throws on corrupt JSON: nothing removed
-    const { cands, all } = discover(records);
-    const removedPaths = new Set();
+    const boards = readBoards(storeDir);
+    const cands = discover(records, readParents(parentsFile));
+    if (opts.dryRun !== true) {
+      writeParents(parentsFile, Object.fromEntries(cands.filter(c => c.kind !== 'run' && c.runs.length > 0)
+        .map(c => [c.path, { branch: c.branch, runs: c.runs }])));
+    }
+    const context = { records, boards, procs, commands: opts.commands ?? [], now, removedPaths: new Set() };
     const removed = [], kept = [];
-    for (const c of cands) {
-      try {
-        const reason = keepReason(c, records, procs, all, removedPaths, now);
-        if (reason) { kept.push({ path: c.path, reason }); continue; }
-        const r = removeCandidate(c, records, agentsDir, now, opts.dryRun === true);
-        if (r.reason) { kept.push({ path: c.path, reason: r.reason }); continue; }
-        removedPaths.add(c.path);
-        removed.push({ path: c.path, backup: r.backup, saved: r.saved });
-      } catch (e) {
-        kept.push({ path: c.path, reason: 'git-error: ' + (e.message || e) });
+    // A folder goes after its children, so those that wait for one are tried again.
+    for (let left = cands; left.length > 0;) {
+      const waiting = [];
+      const before = removed.length;
+      for (const c of left) {
+        try {
+          const reason = keepReason(c, context);
+          if (reason === 'child-worktree') { waiting.push(c); continue; }
+          if (reason) { kept.push({ path: c.path, reason }); continue; }
+          const r = removeCandidate(c, records, agentsDir, now, opts.dryRun === true);
+          if (r.reason) { kept.push({ path: c.path, reason: r.reason }); continue; }
+          context.removedPaths.add(c.path);
+          removed.push({ path: c.path, backup: r.backup, saved: r.saved });
+        } catch (e) {
+          kept.push({ path: c.path, reason: 'git-error: ' + (e.message || e) });
+        }
       }
+      if (removed.length === before) {
+        kept.push(...waiting.map(c => ({ path: c.path, reason: 'child-worktree' })));
+        break;
+      }
+      left = waiting;
     }
     return { removed, kept };
   } finally {
@@ -290,7 +386,16 @@ export function clean(opts = {}) {
   }
 }
 
-function keepReason(c, records, procs, all, removedPaths, now) {
+// An app may be at work in a folder with its own cwd elsewhere, as Unity is.
+function isNamedIn(command, dir) {
+  for (let i = command.indexOf(dir); i >= 0; i = command.indexOf(dir, i + 1)) {
+    const next = command[i + dir.length];
+    if (next === undefined || /[\s/"':;,]/.test(next)) return true;
+  }
+  return false;
+}
+
+function keepReason(c, { records, boards, procs, commands, now, removedPaths }) {
   if (c.entry.locked || c.entry.prunable) return 'locked-or-prunable';
   const gd = tryGit(c.path, ['rev-parse', '--absolute-git-dir']);
   if (gd === null) return 'git-error';
@@ -299,12 +404,8 @@ function keepReason(c, records, procs, all, removedPaths, now) {
   }
   if (runningInside(records, c.path)) return 'running-run';
   for (const p of procs) if (inside(rp(p), c.path)) return 'process-cwd';
-  if (c.kind === 'B') {
-    for (const w of all) {
-      const wp = rp(w.path);
-      if (wp !== c.path && wp.startsWith(c.path + '-ext-') && !removedPaths.has(wp)) return 'child-worktree';
-    }
-  }
+  if (commands.some(line => isNamedIn(line, c.path) || isNamedIn(line, c.entry.path))) return 'process-args';
+  if ((c.children ?? []).some(p => !removedPaths.has(p))) return 'child-worktree';
   // Before git status, which is slow in a big folder.
   if (now - lastActivity(c, records, []) < THIRTY_MIN) return 'recent-activity';
   const entries = statusEntries(c.path);
@@ -315,13 +416,25 @@ function keepReason(c, records, procs, all, removedPaths, now) {
   }
   const idle = now - lastActivity(c, records, entries);
   if (idle < THIRTY_MIN) return 'recent-activity';
+  const isParent = c.kind === 'parent';
+  const state = jobState(boards, c.runs, isParent);
+  if (state === 'blocked') return 'blocked-job'; // waits for the person
+  if (state === 'open' && (isParent || idle < ONE_DAY)) return 'job-open';
+  if (isParent) {
+    // It may be a folder of the person's own: it never goes with work unmerged.
+    if (state === 'unknown' && idle < ONE_DAY) return 'no-board-recent';
+    if (!isMerged(c, entries)) return 'unmerged-parent';
+    return hasCommits(c) ? null : 'not-started';
+  }
   if (idle < ONE_DAY && !isMerged(c, entries)) return 'unmerged-recent';
   // Claude makes its folders before handing them out: one with no commit may be waiting.
-  if (idle < ONE_DAY && c.kind === 'B' && entries.length === 0) {
-    const log = tryGit(c.path, ['reflog', 'show', '--format=%h', 'refs/heads/' + c.branch]);
-    if (log === null || log.trim().split('\n').length < 2) return 'not-started';
-  }
+  if (idle < ONE_DAY && c.kind === 'node' && entries.length === 0 && !hasCommits(c)) return 'not-started';
   return null;
+}
+
+function hasCommits(c) {
+  const log = tryGit(c.path, ['reflog', 'show', '--format=%h', 'refs/heads/' + c.branch, '--']);
+  return log !== null && log.trim().split('\n').length > 1;
 }
 
 function removeCandidate(c, records, agentsDir, now, dryRun) {
@@ -343,7 +456,8 @@ function removeCandidate(c, records, agentsDir, now, dryRun) {
   const saved = ignored.length ? saveIgnored(c, ignored, agentsDir, now) : null;
   // From the main tree: the folder itself is gone after the first command.
   git(c.main, ['worktree', 'remove', '--force', c.path]);
-  tryGit(c.main, ['update-ref', '-d', 'refs/heads/' + c.branch, head]);
+  // The branch of a parent folder may be the person's, and costs nothing to keep.
+  if (c.kind !== 'parent') tryGit(c.main, ['update-ref', '-d', 'refs/heads/' + c.branch, head]);
   return { backup, saved };
 }
 
@@ -358,9 +472,10 @@ if (self && rp(path.resolve(self)) === rp(fileURLToPath(import.meta.url))) {
   } catch (e) {
     procs = String(e.stdout || '').split('\n').filter(l => l[0] === 'n').map(l => l.slice(1));
   }
+  const commands = execFileSync('ps', ['-axww', '-o', 'command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n');
   if (procs.length === 0) { console.error('lsof: no output'); process.exit(1); }
   try {
-    console.log(JSON.stringify(clean({ procs, dryRun })));
+    console.log(JSON.stringify(clean({ procs, commands, dryRun })));
   } catch (e) {
     console.error(String(e && e.message || e));
     process.exit(1);
