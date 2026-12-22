@@ -3,6 +3,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Board, Counts, Idea, Job, Mode, Plan, TaskStatus, View } from '../types'
 import { COLORS, GLYPHS, type Icon, iconSvg, LEAD_PX, ROW_PX, RULE_PX, RULE_SVG } from './look'
+import { cleanIfDue, resetFolders, tickFolders } from './folders-run'
 import { firstPrompt, GENERAL, jobsIn, namesById, nextPrompt, reportOf } from './child'
 import {
   addIdea,
@@ -42,10 +43,7 @@ const PANE = 'na'
 const POLL_MS = 15_000
 const RETRY_MS = 30_000
 const WAIT_SECONDS = 240
-// How often finished job folders are cleared, all sessions together.
-const CLEAN_MS = 30 * 60_000
 const CLEAN_CHECK_MS = 5 * 60_000
-const CLEAN_LIMIT_MS = 5 * 60_000
 // The narrowest a column of the task board gets, in cells.
 const COLUMN_MIN = 22
 // Ideas the queue shows until the person asks for all.
@@ -317,40 +315,6 @@ const poll = async ($: Dollar) => {
     await update($, runs, () => lines)
 }
 
-/** Clears the worktrees NA runs left behind; the script decides which. */
-const clean = async ($: Dollar) => {
-  const now = await $.clock.now()
-  const held = await $.store.get('cleaned-at', { isVersioned: true })
-  if (typeof held.value === 'number' && now - held.value < CLEAN_MS) return
-  // The session that sets the time is the one that cleans.
-  const { isSet } = await $.store.set('cleaned-at', now, { ifVersion: held.version })
-  if (!isSet) return
-  const { exitCode, stdout, stderr } = await $.process.run(
-    // An app opened from the Dock may have a PATH without node or lsof.
-    [
-      '/bin/sh',
-      '-c',
-      'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/sbin" exec node "$0"',
-      `${$.plugin.root}/scripts/clean.mjs`,
-    ],
-    { timeoutMs: CLEAN_LIMIT_MS },
-  )
-  if (exitCode !== 0) throw new Error(stderr.trim().slice(0, 200) || `mã ${exitCode}`)
-  const { removed } = JSON.parse(stdout) as { removed: { backup: string | null; saved: string | null }[] }
-  if (removed.length === 0) return
-  const backed = removed.filter(one => one.backup !== null).length
-  const saved = removed.filter(one => one.saved !== null).length
-  const note =
-    (backed > 0 ? `, ${backed} thư mục chưa gộp đã lưu ở refs/na-cleaned` : '') +
-    (saved > 0 ? `, tệp ngoài git của ${saved} thư mục đã chép vào ~/.alf/aaa/na-cleaned` : '')
-  $.ui.toast(`NA: đã dọn ${removed.length} thư mục job xong${note}.`)
-}
-
-const cleanQuietly = ($: Dollar) =>
-  clean($).catch(error =>
-    $.ui.toast(`NA: chưa dọn được thư mục job: ${error instanceof Error ? error.message : String(error)}`),
-  )
-
 /** Runs work a press or a turn's end starts, which must not wait for it. */
 const start = ($: Dollar, work: Promise<unknown>) => {
   void work.catch(error =>
@@ -437,11 +401,14 @@ export const register: Register = on => {
       isDeferred: false,
     })
     await load($)
+    await resetFolders($)
     void $.ui.open({ id: PANE, title: 'NA' })
-    void listen($)
+    // Ends when a reload takes this module away: its `$` then refuses every call.
+    void listen($).catch(() => undefined)
     start($, poll($))
     $.clock.every(POLL_MS, () => void poll($).catch(() => undefined))
-    $.clock.every(CLEAN_CHECK_MS, () => void cleanQuietly($))
+    $.clock.every(POLL_MS, () => void tickFolders($).catch(() => undefined))
+    $.clock.every(CLEAN_CHECK_MS, () => void cleanIfDue($).catch(() => undefined))
 
     return next(e)
   })

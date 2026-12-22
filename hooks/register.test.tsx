@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import type { Board } from '../types'
+import type { Board, Folder } from '../types'
 import { addIdea, EMPTY_BOARD, nextIdea, parseRuns, setIdea, summarizeRuns } from './na'
 import { columnsOf, EMPTY_PLAN, progressOf, putTasks, removeTask, stepTask, summariesOf } from './tasks'
 
@@ -53,6 +53,12 @@ type World = {
   cleaned: string
   cleans: number
   toasts: string[]
+  /** The script's other commands, and what `--list` and `--remove` print; '' is a failure. */
+  calls: string[][]
+  listed: string
+  answer: string
+  holdList: boolean
+  panes: { id: string; isPlaced: boolean }[]
 }
 
 /** Stands for the engine and the `aaa` CLI beneath the mod. */
@@ -61,6 +67,7 @@ const setUp = async ($: any, on: any, tick = 1000) => {
     prompts: [], news: [], refuse: false, hold: false, session: 'session-1', list: '',
     spawned: [], sent: [], noSpawn: false, gone: [],
     cleaned: '{"removed":[],"kept":[]}', cleans: 0, toasts: [],
+    calls: [], listed: '{"scannedAt":1,"folders":[]}', answer: '{"removed":[],"kept":[]}', holdList: false, panes: [],
   }
   const clock = mock.clock(on)
   mock.store(on)
@@ -78,17 +85,26 @@ const setUp = async ($: any, on: any, tick = 1000) => {
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
   on('turn.start', (_: unknown, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
-  on('process.run', (_: unknown, e: any) => {
-    const isClean = e.argv.some((one: string) => one.endsWith('/scripts/clean.mjs'))
-    if (isClean) world.cleans += 1
+  on('ui.panes', () => ({ value: world.panes }))
+  on('process.run', async (_: unknown, e: any) => {
+    const isScript = e.argv[3]?.endsWith('/scripts/clean.mjs')
+    const [command, ...rest] = e.argv.slice(4)
+    let stdout = world.list
+    if (isScript && command === undefined) {
+      world.cleans += 1
+      stdout = world.cleaned
+    } else if (isScript) {
+      world.calls.push([command, ...rest])
+      while (command === '--list' && world.holdList) await clock.sleep(1000)
+      stdout =
+        command === '--list' ? world.listed
+        : command === '--remove' ? world.answer
+        : command === '--sizes' ? JSON.stringify({ sizes: Object.fromEntries(rest.map((one: string) => [one, 2048])) })
+        : JSON.stringify({ pinned: command === '--pin' })
+    }
+    const isBad = isScript && stdout === ''
     return {
-      value: {
-        exitCode: isClean && world.cleaned === '' ? 1 : 0,
-        stdout: isClean ? world.cleaned : world.list,
-        stderr: isClean && world.cleaned === '' ? 'bad record' : '',
-        isStdoutTruncated: false,
-        isStderrTruncated: false,
-      },
+      value: { exitCode: isBad ? 1 : 0, stdout, stderr: isBad ? 'bad record' : '', isStdoutTruncated: false, isStderrTruncated: false },
     }
   })
   on('process.spawn', async function* () {
@@ -317,7 +333,6 @@ test('the next idea starts when a child ends its turn, and Claude knows the chil
 
 test('finished job folders are cleared each half hour, and a failure is told', async ($, on) => {
   const { world, clock } = await setUp($, on, 3_600_000)
-  const MINUTE = 60_000
   world.cleaned = '{"removed":[{"path":"/a","backup":null,"saved":null},{"path":"/b","backup":"refs/na-cleaned/b-1","saved":"/s"}],"kept":[]}'
   await clock.advance(5 * MINUTE)
   await clock.settle()
@@ -333,6 +348,61 @@ test('finished job folders are cleared each half hour, and a failure is told', a
   await clock.settle()
   expect(world.cleans).toBe(2)
   expect(world.toasts.at(-1)).toContain('bad record')
+})
+
+const MINUTE = 60_000
+const FOLDER: Folder = {
+  path: '/x/ag-1', branch: 'ext/ag-1', main: '/project', kind: 'run', jobs: ['ocr-n2'],
+  reason: 'job-open', lock: null, isPinned: false, lastActivity: 0,
+}
+const listOf = (...paths: string[]) =>
+  JSON.stringify({ scannedAt: 1, folders: paths.map(path => ({ ...FOLDER, path })) })
+const OPEN = [{ id: 'na', isPlaced: true }, { id: 'na-folders', isPlaced: true }]
+const countOf = (world: World, command: string) => world.calls.filter(one => one[0] === command).length
+
+test('folders are read only while their pane is drawn', async ($, on) => {
+  const { world, clock } = await setUp($, on, 3_600_000)
+  world.panes = [{ id: 'na', isPlaced: true }, { id: 'na-folders', isPlaced: false }]
+  await clock.advance(4 * MINUTE)
+  await clock.settle()
+  expect(countOf(world, '--list')).toBe(0)
+  // The cleaning reads them once, so that the summary is not too old.
+  await clock.advance(1 * MINUTE)
+  await clock.settle()
+  expect([world.cleans, countOf(world, '--list')]).toEqual([1, 1])
+  await clock.advance(4 * MINUTE)
+  await clock.settle()
+  expect(countOf(world, '--list')).toBe(1)
+
+  world.panes = OPEN
+  await clock.advance(15_000)
+  await clock.settle()
+  expect(countOf(world, '--list')).toBe(2)
+  await clock.advance(45_000)
+  await clock.settle()
+  expect(countOf(world, '--list')).toBe(2)
+  await clock.advance(15_000)
+  await clock.settle()
+  expect(countOf(world, '--list')).toBe(3)
+})
+
+test('sizes are read one folder a time, again after an hour', async ($, on) => {
+  const { world, clock } = await setUp($, on, 3_600_000)
+  world.listed = listOf('/x/ag-1', '/x/ag-2')
+  world.panes = OPEN
+  const measured = () => world.calls.filter(one => one[0] === '--sizes')
+  await clock.advance(15_000)
+  await clock.settle()
+  await clock.advance(15_000)
+  await clock.settle()
+  expect(measured()).toEqual([['--sizes', '/x/ag-1'], ['--sizes', '/x/ag-2']])
+  world.listed = listOf('/x/ag-2')
+  await clock.advance(58 * MINUTE)
+  await clock.settle()
+  expect(measured().length).toBe(2)
+  await clock.advance(4 * MINUTE)
+  await clock.settle()
+  expect(measured().slice(2)).toEqual([['--sizes', '/x/ag-2']])
 })
 
 test('claude mode sends all to Claude alone and holds the queue', async ($, on) => {

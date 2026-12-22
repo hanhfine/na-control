@@ -40,6 +40,38 @@ export type Run = { name: string; status: string; isLive: boolean }
 
 export type Relay = { status: 'starting' | 'listening' | 'error'; note?: string }
 
+/** One git worktree NA left behind, as `scripts/clean.mjs --list` tells it. */
+export type Folder = {
+  path: string
+  branch: string
+  /** The repository it belongs to. */
+  main: string
+  kind: 'run' | 'node' | 'parent'
+  /** The names of its runs, such as "ocr-n16". */
+  jobs: string[]
+  /** Why the cleaning keeps it; null: it goes at the next one. */
+  reason: string | null
+  /** Why the person cannot remove it either; null: they can. */
+  lock: string | null
+  isPinned: boolean
+  lastActivity: number
+}
+
+/** The last scan, in `$.store` for every session; `scannedAt` 0 is none yet. */
+export type Folders = { scannedAt: number; folders: Folder[] }
+
+/** What each folder takes on disk, by path; null: it could not be read. */
+export type FolderSizes = Record<string, { kb: number | null; at: number }>
+
+export type FolderView = {
+  work: '' | 'scan' | 'clean' | 'remove'
+  error: string
+  /** The path the person is asked about before it is removed. */
+  asking: string
+  /** The other projects' groups the person unfolded, by repository. */
+  open: Record<string, boolean>
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'na-control': {
@@ -50,6 +82,9 @@ declare module 'claude-code' {
       runs: Shaped<Run[]>
       inbox: Shaped<string[]>
       children: Shaped<Record<string, string>>
+      folders: Shaped<Folders>
+      folderSizes: Shaped<FolderSizes>
+      folderView: Shaped<FolderView>
     }
   }
 }
