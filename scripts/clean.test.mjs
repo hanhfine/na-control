@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { clean, list, pin, unpin, sizes } from './clean.mjs';
+import { clean, list, pin, remove, sizes, unpin } from './clean.mjs';
 
 const HOUR = 3600_000;
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -53,8 +53,9 @@ const setUp = (t, name = 'dọn thử ') => {
   };
   const run = (hours, rest = {}) => clean({ agentsDir: agents, storeDir: store, now: Date.now() + hours * HOUR, ...rest });
   const look = (hours, rest = {}) => list({ agentsDir: agents, storeDir: store, now: Date.now() + hours * HOUR, ...rest });
+  const drop = (dir, branch, hours = 0, rest = {}) => remove(dir, branch, { agentsDir: agents, storeDir: store, now: Date.now() + hours * HOUR, ...rest });
   const pins = path.join(agents, '..', 'na-pins.json');
-  return { root, repo, agents, store, record, ext, na, commit, board, linked, run, look, pins, at: { agentsDir: agents } };
+  return { root, repo, agents, store, record, ext, na, commit, board, linked, run, look, drop, pins, at: { agentsDir: agents } };
 };
 const HEX = '0123456789ab';
 const why = out => out.kept.map(k => k.reason);
@@ -363,7 +364,7 @@ test('a broken pin file removes nothing', t => {
   const w = setUp(t); const dir = w.ext(HEX);
   for (const text of ['{', '[]', 'null']) {
     fs.writeFileSync(w.pins, text);
-    for (const act of [() => w.run(48), () => w.look(48), () => pin(dir, 'x', w.at), () => unpin(dir, w.at)]) assert.throws(act, /bad file/);
+    for (const act of [() => w.run(48), () => w.look(48), () => w.drop(dir, 'ext/ag-' + HEX), () => pin(dir, 'x', w.at), () => unpin(dir, w.at)]) assert.throws(act, /bad file/);
     assert.equal(fs.readFileSync(w.pins, 'utf8'), text);
   }
   assert.equal(fs.existsSync(dir), true);
@@ -426,11 +427,89 @@ test('arguments it does not know are refused, and nothing is removed', t => {
   const old = new Date(Date.now() - 48 * HOUR);
   const gd = git(dir, 'rev-parse', '--absolute-git-dir');
   for (const f of ['HEAD', 'index']) fs.utimesSync(path.join(gd, f), old, old);
-  for (const args of [['--x'], ['x'], ['--list', '--dry-run'], ['--pin', dir], ['--branch', 'b'], ['--unpin'], ['--sizes']]) {
+  for (const args of [['--x'], ['x'], ['--list', '--dry-run'], ['--pin', dir], ['--branch', 'b'], ['--unpin'], ['--sizes'],
+    ['--remove', dir], ['--remove', dir, '--pin', dir, '--branch', 'ext/ag-' + HEX], ['--remove', '', '--branch', 'x']]) {
     const out = cli(w, ...args);
     assert.deepEqual([out.status, out.stdout], [1, ''], args.join(' '));
     assert.notEqual(out.stderr, '');
   }
   assert.equal(fs.existsSync(dir), true);
   assert.equal(JSON.parse(cli(w).stdout).removed.length, 1); // it was ready to go
+});
+
+test('a person may remove a folder that only waits', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  w.record('ag-' + HEX, { worktree: dir, session: 's', name: 'việc-n4' });
+  w.board({ 4: 'blocked' });
+  w.commit(dir, 'b.txt', 'b\n');
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'edited\n');
+  assert.deepEqual(told(w.look(1).folders[0]), ['blocked-job', null]);
+  const out = w.drop(dir, 'ext/ag-' + HEX);
+  assert.deepEqual([out.removed.map(r => r.path), out.kept], [[dir], []]);
+  const [{ backup }] = out.removed;
+  assert.equal(git(w.repo, 'show', backup + ':b.txt'), 'b');
+  assert.equal(git(w.repo, 'show', backup + ':a.txt'), 'edited');
+  assert.equal(fs.existsSync(dir), false);
+});
+
+test('no lock gives way to a person', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  const branch = 'ext/ag-' + HEX;
+  const refused = (reason, rest) => {
+    assert.deepEqual(w.drop(dir, branch, 48, rest), { removed: [], kept: [{ path: dir, reason }] });
+    assert.equal(fs.existsSync(dir), true);
+  };
+  pin(dir, branch, w.at); refused('pinned'); unpin(dir, w.at);
+  refused('process-cwd', { procs: [dir] });
+  const mark = path.join(git(dir, 'rev-parse', '--absolute-git-dir'), 'MERGE_HEAD');
+  fs.writeFileSync(mark, ''); refused('in-progress:MERGE_HEAD'); fs.rmSync(mark);
+  fs.mkdirSync(path.join(dir, 'in')); git(path.join(dir, 'in'), 'init', '-q');
+  git(path.join(dir, 'in'), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x', '--allow-empty');
+  refused('nested-repo');
+  fs.rmSync(path.join(dir, 'in'), { recursive: true });
+  // A run that began after the person was shown the folder.
+  assert.deepEqual(told(w.look(48).folders[0]), [null, null]);
+  w.record('ag-ffffffffffff', { status: 'running', cwd: dir }); refused('running-run');
+});
+
+test('only a folder it found itself goes', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  const own = w.linked('của tôi', 'của-tôi', 'main');
+  for (const [at, branch] of [[dir, 'ext/khác'], [w.repo, 'main'], [own, 'của-tôi'], [path.join(w.root, 'không có'), 'x']]) {
+    const had = fs.existsSync(at);
+    assert.deepEqual(w.drop(at, branch, 48), { removed: [], kept: [{ path: at, reason: 'not-found' }] });
+    assert.equal(fs.existsSync(at), had);
+  }
+});
+
+test('a removed child still ties its parent', t => {
+  const w = setUp(t); const { parent, node, own } = tree(w);
+  assert.deepEqual(w.drop(node, 'na/việc-n4').kept, [{ path: node, reason: 'child-worktree' }]);
+  assert.equal(w.drop(own, 'ext/ag-' + HEX).removed.length, 1);
+  assert.equal(w.drop(node, 'na/việc-n4').removed.length, 1);
+  assert.deepEqual(w.look(1).folders.map(f => f.path), [parent]);
+  assert.deepEqual(w.drop(parent, 'moc/gộp').kept, [{ path: parent, reason: 'unmerged-parent' }]);
+  git(w.repo, 'merge', '-q', '--ff-only', 'moc/gộp');
+  assert.equal(w.drop(parent, 'moc/gộp').removed.length, 1);
+  assert.equal(git(w.repo, 'branch', '--list', 'moc/*', '--format=%(refname:short)'), 'moc/gộp');
+});
+
+test('a removal waits its turn', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  const lock = path.join(w.agents, '..', 'clean.lock');
+  fs.mkdirSync(lock);
+  assert.deepEqual(remove(dir, 'ext/ag-' + HEX, w.at), { removed: [], kept: [], busy: true });
+  assert.equal(fs.existsSync(dir), true);
+  fs.rmdirSync(lock);
+  assert.equal(w.drop(dir, 'ext/ag-' + HEX).removed.length, 1);
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('the command removes one folder, and needs its branch', t => {
+  const w = setUp(t, "dự 'án' NA "); const dir = w.ext(HEX);
+  assert.equal(cli(w, '--remove', dir).status, 1);
+  assert.equal(fs.existsSync(dir), true);
+  const { stdout } = cli(w, '--remove', dir, '--branch', 'ext/ag-' + HEX);
+  assert.equal(stdout, JSON.stringify({ removed: [{ path: dir, backup: null, saved: null }], kept: [] }) + '\n');
+  assert.equal(fs.existsSync(dir), false);
 });

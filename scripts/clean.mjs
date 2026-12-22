@@ -119,6 +119,12 @@ function writeParents(file, parents) {
   fs.renameSync(file + '.tmp', file);
 }
 
+// Before anything goes: the link of a parent to its runs goes with their folders.
+function rememberParents(file, cands) {
+  writeParents(file, Object.fromEntries(cands.filter(c => c.kind !== 'run' && c.runs.length > 0)
+    .map(c => [c.path, { branch: c.branch, runs: c.runs }])));
+}
+
 function pinsFile(agentsDir) { return path.join(agentsDir, '..', 'na-pins.json'); }
 
 // Folders the person keeps, by path: { branch }. Throws on a broken file, as
@@ -415,8 +421,7 @@ export function clean(opts = {}) {
     const pins = readPins(pinsFile(agentsDir));
     const cands = discover(records, readParents(parentsFile));
     if (opts.dryRun !== true) {
-      writeParents(parentsFile, Object.fromEntries(cands.filter(c => c.kind !== 'run' && c.runs.length > 0)
-        .map(c => [c.path, { branch: c.branch, runs: c.runs }])));
+      rememberParents(parentsFile, cands);
       if (Object.keys(pins).some(p => !fs.existsSync(p))) {
         // Only tidying: the next cleaning does it if another writer is at work.
         try {
@@ -450,6 +455,37 @@ export function clean(opts = {}) {
       left = waiting;
     }
     return { removed, kept };
+  } finally {
+    try { fs.rmdirSync(lockDir); } catch {}
+  }
+}
+
+// Removes one folder the person chose, whatever it waits for, unless a lock holds.
+export function remove(dir, branch, opts = {}) {
+  const now = opts.now ?? Date.now();
+  const { agentsDir } = folders(opts);
+  const parentsFile = path.join(agentsDir, '..', 'na-parents.json');
+  const lockDir = path.join(agentsDir, '..', 'clean.lock');
+  const kept = reason => ({ removed: [], kept: [{ path: dir, reason }] });
+  if (!acquireLock(lockDir, now)) return { removed: [], kept: [], busy: true };
+  try {
+    const records = readRecords(agentsDir);
+    const pins = readPins(pinsFile(agentsDir));
+    const cands = discover(records, readParents(parentsFile));
+    const c = cands.find(o => o.path === rp(dir) && o.branch === branch);
+    if (!c) return kept('not-found');
+    rememberParents(parentsFile, cands);
+    try {
+      const lock = lockReason(c, {
+        records, pins, procs: opts.procs ?? [], commands: opts.commands ?? [],
+        removedPaths: new Set(), statusOf: statusEntries,
+      });
+      if (lock) return kept(lock);
+      const r = removeCandidate(c, records, agentsDir, now, false);
+      return r.reason ? kept(r.reason) : { removed: [{ path: c.path, backup: r.backup, saved: r.saved }], kept: [] };
+    } catch (e) {
+      return kept('git-error: ' + (e.message || e));
+    }
   } finally {
     try { fs.rmdirSync(lockDir); } catch {}
   }
@@ -624,23 +660,26 @@ function main(args) {
     args, allowPositionals: true,
     options: {
       'dry-run': { type: 'boolean' }, list: { type: 'boolean' }, sizes: { type: 'boolean' },
-      pin: { type: 'string' }, unpin: { type: 'string' }, branch: { type: 'string' },
+      pin: { type: 'string' }, unpin: { type: 'string' }, remove: { type: 'string' }, branch: { type: 'string' },
     },
   });
-  const asked = ['dry-run', 'list', 'sizes', 'pin', 'unpin'].filter(name => values[name] !== undefined);
+  const asked = ['dry-run', 'list', 'sizes', 'pin', 'unpin', 'remove'].filter(name => values[name] !== undefined);
   if (asked.length > 1) throw new Error('one of these at a time: ' + asked.map(name => '--' + name).join(' '));
-  if ((values.pin !== undefined) !== (values.branch !== undefined)) throw new Error('--pin and --branch go together');
-  if ([values.pin, values.unpin, values.branch].includes('')) throw new Error('empty argument');
+  if ((values.pin ?? values.remove) === undefined !== (values.branch === undefined)) {
+    throw new Error('--branch goes with --pin or --remove, and they with it');
+  }
+  if ([values.pin, values.unpin, values.remove, values.branch].includes('')) throw new Error('empty argument');
   if ((values.sizes === true) !== (positionals.length > 0)) throw new Error('--sizes and folders go together');
   if (values.pin !== undefined) return pin(values.pin, values.branch);
   if (values.unpin !== undefined) return unpin(values.unpin);
   if (values.sizes) return sizes(positionals);
+  if (values.remove !== undefined) return remove(values.remove, values.branch, processes());
   if (values.list) return list(processes());
   return clean({ ...processes(), dryRun: values['dry-run'] === true });
 }
 
 // CLI: node scripts/clean.mjs [--dry-run | --list | --pin <folder> --branch <branch>
-// | --unpin <folder> | --sizes <folder>...]. Prints exactly one JSON line.
+// | --unpin <folder> | --remove <folder> --branch <branch> | --sizes <folder>...]. Prints exactly one JSON line.
 const self = process.argv[1];
 if (self && rp(path.resolve(self)) === rp(fileURLToPath(import.meta.url))) {
   try {
