@@ -3,7 +3,9 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Board, Counts, Idea, Job, Mode, Plan, TaskStatus, View } from '../types'
 import { COLORS, GLYPHS, type Icon, iconSvg, LEAD_PX, ROW_PX, RULE_PX, RULE_SVG } from './look'
-import { cleanIfDue, resetFolders, tickFolders } from './folders-run'
+import { summaryOf } from './folders'
+import { drawFolders, openFolders } from './folders-pane'
+import { cleanIfDue, FOLDERS_PANE, readFolders, resetFolders, tickFolders } from './folders-run'
 import { firstPrompt, GENERAL, jobsIn, namesById, nextPrompt, reportOf } from './child'
 import {
   addIdea,
@@ -356,7 +358,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'na',
       description: 'Mở pane NA, đổi mode hoặc thêm ý tưởng',
-      argumentHint: '[claude|normal|idle|pause|resume|add <ý tưởng>]',
+      argumentHint: '[claude|normal|idle|pause|resume|folders|add <ý tưởng>]',
       immediate: true,
     })
     await $.tool.register({
@@ -428,12 +430,16 @@ export const register: Register = on => {
       await submitIdea($, e.args.trim().slice(verb.length))
       return { text: 'NA: đã nhận ý tưởng.' }
     }
+    if (verb === 'folders') {
+      start($, openFolders($))
+      return { text: 'Đã mở pane Thư mục NA.' }
+    }
     await $.ui.open({ id: PANE, title: 'NA' })
     return {
       text:
         verb === ''
           ? 'Đã mở pane NA.'
-          : 'Dùng: /na [claude|normal|idle|pause|resume|add <ý tưởng>]',
+          : 'Dùng: /na [claude|normal|idle|pause|resume|folders|add <ý tưởng>]',
     }
   })
 
@@ -657,6 +663,7 @@ export const register: Register = on => {
     const folds = await read($, view)
     const fold = (change: (value: View) => View) => start($, update($, view, change))
     const waiting = await read($, inbox)
+    const summary = summaryOf((await readFolders($)).list)
     const { accent, muted, urgent } = COLORS
 
     const icon = (name: Icon, color: string, width = ROW_PX) =>
@@ -1048,7 +1055,21 @@ export const register: Register = on => {
             </Box>
           )}
         </Box>
+        <Box flexDirection="column">
+          {rule()}
+          <Box paddingX={1}>
+            <Button
+              key="folders-open"
+              plain
+              dimColor
+              label={`${summary} ›`}
+              onPress={() => start($, openFolders($))}
+            />
+          </Box>
+        </Box>
       </Box>
     )
   })
+
+  on('ui.render', { component: 'Pane', requestId: FOLDERS_PANE }, ($, e) => drawFolders($, e))
 }

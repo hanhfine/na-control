@@ -45,7 +45,16 @@ async function runScript($: Dollar, args: string[]): Promise<string> {
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 const nameOf = (path: string) => path.slice(path.lastIndexOf('/') + 1)
 
-async function setView($: Dollar, change: Partial<FolderView>) {
+/** What the panes draw: the engine lets an atom be read only in the file that makes it. */
+export async function readFolders($: Dollar) {
+  return {
+    list: await read($, folders),
+    sizes: await read($, folderSizes),
+    view: await read($, folderView),
+  }
+}
+
+export async function setView($: Dollar, change: Partial<FolderView>) {
   await update($, folderView, value => ({ ...value, ...change }))
 }
 

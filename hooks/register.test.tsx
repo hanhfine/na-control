@@ -58,6 +58,8 @@ type World = {
   listed: string
   answer: string
   holdList: boolean
+  holdClean: boolean
+  opened: string[]
   panes: { id: string; isPlaced: boolean }[]
 }
 
@@ -67,14 +69,18 @@ const setUp = async ($: any, on: any, tick = 1000) => {
     prompts: [], news: [], refuse: false, hold: false, session: 'session-1', list: '',
     spawned: [], sent: [], noSpawn: false, gone: [],
     cleaned: '{"removed":[],"kept":[]}', cleans: 0, toasts: [],
-    calls: [], listed: '{"scannedAt":1,"folders":[]}', answer: '{"removed":[],"kept":[]}', holdList: false, panes: [],
+    calls: [], listed: '{"scannedAt":1,"folders":[]}', answer: '{"removed":[],"kept":[]}', holdList: false, holdClean: false,
+    opened: [], panes: [],
   }
   const clock = mock.clock(on)
   mock.store(on)
   mock.env(on, { HOME: '/home/me' })
   on('command.register', () => ({ value: { command: 'na' } }))
   on('tool.register', () => ({ value: { tool: 'mcp__na-control__idea_done' } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.open', (_: unknown, e: any) => {
+    world.opened.push(e.id)
+    return { value: { isPlaced: true } }
+  })
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', (_: unknown, e: any) => {
     world.toasts.push(e.text)
@@ -92,6 +98,7 @@ const setUp = async ($: any, on: any, tick = 1000) => {
     let stdout = world.list
     if (isScript && command === undefined) {
       world.cleans += 1
+      while (world.holdClean) await clock.sleep(1000)
       stdout = world.cleaned
     } else if (isScript) {
       world.calls.push([command, ...rest])
@@ -693,3 +700,149 @@ for (const surface of ['desktop', 'terminal'] as const)
     expect(await spins(7)).toBe(false)
     await ui.unmount()
   })
+
+const FOLDERS_PANE = { ...PANE, requestId: 'na-folders', props: { ...PANE.props, title: 'Thư mục NA' } }
+const foldersOf = (...changes: Partial<Folder>[]) =>
+  JSON.stringify({ scannedAt: 1, folders: changes.map(change => ({ ...FOLDER, ...change })) })
+const A = { path: '/x/ag-1', branch: 'ext/ag-1' }
+const B = { path: '/x/ag-2', branch: 'ext/ag-2' }
+
+/** The folders pane on a surface, once its first scan and sizes are in. */
+const openPane = async ($: any, on: any, surface: string, ...changes: Partial<Folder>[]) => {
+  const { world, clock } = await setUp($, on, 3_600_000)
+  world.listed = foldersOf(...changes)
+  world.panes = OPEN
+  await clock.advance(15_000)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...FOLDERS_PANE, surface } as any)
+  const press = async (key: string) => {
+    await ui.press({ key })
+    await clock.settle()
+  }
+  const has = async (key: string) => (await ui.find({ key })) !== undefined
+  const wordsOf = async (key: string) => JSON.stringify(await ui.find({ key }))
+  return { world, clock, ui, press, has, wordsOf }
+}
+
+for (const surface of ['desktop', 'terminal'] as const) {
+  test(`the NA pane on ${surface} tells how many folders there are and opens their pane`, async ($, on) => {
+    const { world, clock } = await setUp($, on, 3_600_000)
+    const ui = await $.ui.mount({ ...PANE, surface } as any)
+    expect(JSON.stringify(await ui.find({ key: 'folders-open' }))).toContain('Thư mục NA')
+    world.listed = foldersOf(A, { ...B, reason: null })
+    await ui.press({ key: 'folders-open' })
+    await clock.settle()
+    expect(world.opened.at(-1)).toBe('na-folders')
+    expect(countOf(world, '--list')).toBe(1)
+    expect(JSON.stringify(await ui.find({ key: 'folders-open' }))).toContain('2 thư mục, 1 sẵn sàng dọn')
+    await ui.unmount()
+  })
+
+  test(`a folder on ${surface} shows its runs, reason, size and age`, async ($, on) => {
+    const { ui, wordsOf } = await openPane($, on, surface, {
+      ...A, jobs: ['ocr-n16'], reason: 'unmerged-recent', lastActivity: -3 * 60 * MINUTE,
+    })
+    const words = await wordsOf('folder-/x/ag-1')
+    for (const part of ['ag-1', 'ocr-n16', 'Chưa gộp, chờ 24 giờ', '≈ 2 MB', '3 giờ trước']) expect(words).toContain(part)
+    await ui.unmount()
+  })
+
+  test(`other projects stay folded on ${surface} until pressed`, async ($, on) => {
+    const { ui, press, has } = await openPane($, on, surface, A, { path: '/other/x', main: '/other' })
+    expect(await has('folder-/x/ag-1')).toBe(true)
+    expect(await has('folder-/other/x')).toBe(false)
+    expect(await ui.find({ type: 'Text', text: /^1 thư mục$/ })).toBeDefined()
+    await press('group-/other')
+    expect(await has('folder-/other/x')).toBe(true)
+    await press('group-/other')
+    expect(await has('folder-/other/x')).toBe(false)
+    await ui.unmount()
+  })
+
+  test(`a locked folder on ${surface} has no way to be removed`, async ($, on) => {
+    const { ui, has } = await openPane($, on, surface, { ...A, reason: 'running-run', lock: 'running-run' })
+    expect([await has('open-/x/ag-1'), await has('pin-/x/ag-1')]).toEqual([true, true])
+    expect(await has('remove-/x/ag-1')).toBe(false)
+    await ui.unmount()
+  })
+
+  test(`removing on ${surface} asks first, one folder at a time`, async ($, on) => {
+    const { world, ui, press, has, wordsOf } = await openPane($, on, surface, A, B)
+    await press('remove-/x/ag-1')
+    expect(await wordsOf('folder-/x/ag-1')).toContain('Xoá ag-1? Phần chưa gộp được lưu trước.')
+    await press('remove-/x/ag-2')
+    expect([await has('remove-yes-/x/ag-1'), await has('remove-yes-/x/ag-2')]).toEqual([false, true])
+    await press('remove-no-/x/ag-2')
+    expect(await has('remove-yes-/x/ag-2')).toBe(false)
+    expect(countOf(world, '--remove')).toBe(0)
+    await press('remove-/x/ag-1')
+    await press('remove-yes-/x/ag-1')
+    expect(world.calls.filter(one => one[0] === '--remove')).toEqual([['--remove', '/x/ag-1', '--branch', 'ext/ag-1']])
+    await ui.unmount()
+  })
+
+  test(`a refused removal on ${surface} tells the new reason and reads again`, async ($, on) => {
+    const { world, ui, press, wordsOf, has } = await openPane($, on, surface, A)
+    expect(await has('folders-error')).toBe(false)
+    world.answer = '{"removed":[],"kept":[{"path":"/x/ag-1","reason":"running-run"}]}'
+    const before = countOf(world, '--list')
+    await press('remove-/x/ag-1')
+    await press('remove-yes-/x/ag-1')
+    expect(await wordsOf('folders-error')).toContain('NA đang chạy trong thư mục')
+    expect(countOf(world, '--list')).toBe(before + 1)
+    await ui.unmount()
+  })
+
+  test(`pins on ${surface} go to the script`, async ($, on) => {
+    const { world, ui, press, wordsOf } = await openPane($, on, surface, A, {
+      ...B, isPinned: true, reason: 'pinned', lock: 'pinned',
+    })
+    expect(await wordsOf('pin-/x/ag-1')).toContain('Giữ lại')
+    expect(await wordsOf('pin-/x/ag-2')).toContain('Bỏ giữ')
+    await press('pin-/x/ag-1')
+    await press('pin-/x/ag-2')
+    expect(world.calls.filter(one => /pin$/.test(one[0]!))).toEqual([
+      ['--pin', '/x/ag-1', '--branch', 'ext/ag-1'],
+      ['--unpin', '/x/ag-2'],
+    ])
+    await ui.unmount()
+  })
+
+  test(`clean now on ${surface} does not wait for the half hour`, async ($, on) => {
+    const { world, clock, ui, press } = await openPane($, on, surface, A)
+    await clock.advance(5 * MINUTE)
+    await clock.settle()
+    expect(world.cleans).toBe(1)
+    await press('folders-clean')
+    expect(world.cleans).toBe(2)
+    await ui.unmount()
+  })
+
+  test(`nothing on ${surface} can be pressed twice while at work`, async ($, on) => {
+    const { world, clock, ui, press, has } = await openPane($, on, surface, A)
+    await press('remove-/x/ag-1')
+    world.holdClean = true
+    await press('folders-clean')
+    for (const key of ['folders-scan', 'folders-clean', 'remove-/x/ag-1', 'remove-yes-/x/ag-1'])
+      expect(await has(key)).toBe(false)
+    expect(await ui.find({ type: 'Text', text: /Đang dọn/ })).toBeDefined()
+    world.holdClean = false
+    await clock.advance(1000)
+    await clock.settle()
+    expect([await has('folders-scan'), await has('remove-/x/ag-1')]).toEqual([true, true])
+    await press('folders-scan')
+    expect(countOf(world, '--list')).toBe(3)
+    await ui.unmount()
+  })
+}
+
+test('/na folders opens the pane without waiting for the scan', async ($, on) => {
+  const { world, clock } = await setUp($, on, 3_600_000)
+  world.holdList = true
+  expect((await runNa($, 'folders')).text).toBe('Đã mở pane Thư mục NA.')
+  expect(world.opened.at(-1)).toBe('na-folders')
+  expect((await runNa($, 'lạ')).text).toContain('folders')
+  world.holdList = false
+  await clock.advance(1000)
+  await clock.settle()
+})
