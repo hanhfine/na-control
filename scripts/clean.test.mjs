@@ -1,18 +1,18 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { clean } from './clean.mjs';
+import { clean, list, pin, unpin, sizes } from './clean.mjs';
 
 const HOUR = 3600_000;
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
 /** A repo whose path has a space and Vietnamese letters, and an empty record folder. */
-const setUp = t => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dọn thử ')));
+const setUp = (t, name = 'dọn thử ') => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name)));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, 'dự án');
   const agents = path.join(root, 'aaa', 'agents');
@@ -52,7 +52,9 @@ const setUp = t => {
     return dir;
   };
   const run = (hours, rest = {}) => clean({ agentsDir: agents, storeDir: store, now: Date.now() + hours * HOUR, ...rest });
-  return { root, repo, agents, store, record, ext, na, commit, board, linked, run };
+  const look = (hours, rest = {}) => list({ agentsDir: agents, storeDir: store, now: Date.now() + hours * HOUR, ...rest });
+  const pins = path.join(agents, '..', 'na-pins.json');
+  return { root, repo, agents, store, record, ext, na, commit, board, linked, run, look, pins, at: { agentsDir: agents } };
 };
 const HEX = '0123456789ab';
 const why = out => out.kept.map(k => k.reason);
@@ -262,4 +264,173 @@ test('the command prints one line of JSON', t => {
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'clean.mjs');
   const out = execFileSync(process.execPath, [script, '--dry-run'], { encoding: 'utf8', env: { ...process.env, NA_AGENTS_DIR: w.agents } });
   assert.deepEqual(JSON.parse(out).kept.map(k => k.reason), ['recent-activity']);
+});
+
+const of = (listing, dir) => listing.folders.find(f => f.path === dir);
+const told = f => [f.reason, f.lock];
+
+test('a listing tells why each folder stays and what locks it', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  w.record('ag-' + HEX, { worktree: dir, session: 's', name: 'ocr-n16' });
+  w.commit(dir, 'b.txt', 'b\n');
+  const { folders: [{ lastActivity, ...folder }], scannedAt } = w.look(1);
+  assert.deepEqual(folder, { path: dir, branch: 'ext/ag-' + HEX, main: w.repo, kind: 'run', jobs: ['ocr-n16'],
+    reason: 'unmerged-recent', lock: null, isPinned: false });
+  assert.ok(Math.abs(Date.now() - lastActivity) < HOUR);
+  assert.ok(scannedAt > Date.now());
+  assert.deepEqual(told(w.look(25).folders[0]), [null, null]);
+});
+
+test('a lock hidden behind a wait is still told', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  fs.mkdirSync(path.join(dir, 'in')); git(path.join(dir, 'in'), 'init', '-q');
+  git(path.join(dir, 'in'), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x', '--allow-empty');
+  assert.deepEqual(told(w.look(0.1).folders[0]), ['recent-activity', 'nested-repo']);
+  assert.deepEqual(told(w.look(48).folders[0]), ['nested-repo', 'nested-repo']);
+});
+
+test('each lock is told', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  const locked = (reason, rest) => assert.deepEqual(told(w.look(48, rest).folders[0]), [reason, reason]);
+  locked('process-cwd', { procs: [path.join(dir, 'x')] });
+  locked('process-args', { commands: ['vim ' + dir + '/a.txt'] });
+  git(w.repo, 'worktree', 'lock', dir);
+  locked('locked-or-prunable');
+  git(w.repo, 'worktree', 'unlock', dir);
+  const mark = path.join(git(dir, 'rev-parse', '--absolute-git-dir'), 'MERGE_HEAD');
+  fs.writeFileSync(mark, '');
+  locked('in-progress:MERGE_HEAD');
+  fs.rmSync(mark);
+  w.record('ag-' + HEX, { worktree: dir, status: 'running' });
+  locked('running-run');
+});
+
+test('an unmerged parent is locked whatever it waits for', t => {
+  const w = setUp(t); const { parent } = tree(w);
+  w.board({ 1: 'todo', 4: 'passed' });
+  assert.deepEqual(told(of(w.look(1), parent)), ['child-worktree', 'child-worktree']);
+  w.run(1);
+  assert.deepEqual(told(of(w.look(1), parent)), ['job-open', 'unmerged-parent']);
+  git(w.repo, 'merge', '-q', '--ff-only', 'moc/gộp');
+  assert.deepEqual(told(of(w.look(1), parent)), ['job-open', null]);
+});
+
+test('large ignored files lock a folder', t => {
+  const w = setUp(t);
+  w.commit(w.repo, '.gitignore', '*.bin\n');
+  const dir = w.ext(HEX);
+  fs.writeFileSync(path.join(dir, 'x.bin'), ''); fs.truncateSync(path.join(dir, 'x.bin'), 201 * 1024 * 1024);
+  assert.deepEqual(told(w.look(25).folders[0]), ['large-ignored-files', 'large-ignored-files']);
+});
+
+test('a listing writes nothing and does not wait for a cleaning', t => {
+  const w = setUp(t); tree(w);
+  const aaa = path.dirname(w.agents);
+  fs.mkdirSync(path.join(aaa, 'clean.lock'));
+  const held = () => [git(w.repo, 'for-each-ref'), fs.readdirSync(aaa, { recursive: true }).sort()];
+  const before = held();
+  assert.equal(w.look(48).folders.length, 3);
+  assert.deepEqual(held(), before);
+});
+
+test('a pinned folder never goes until it is unpinned', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  assert.deepEqual(pin(dir, 'ext/ag-' + HEX, w.at), { pinned: true });
+  assert.deepEqual(why(w.run(48)), ['pinned']);
+  const folder = w.look(48).folders[0];
+  assert.deepEqual([...told(folder), folder.isPinned], ['pinned', 'pinned', true]);
+  assert.deepEqual(unpin(dir, w.at), { pinned: false });
+  assert.equal(w.run(48).removed.length, 1);
+});
+
+test('a pin holds one branch at one path', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  pin(dir, 'ext/khác', w.at);
+  assert.equal(w.look(48).folders[0].isPinned, false);
+  assert.equal(w.run(48).removed.length, 1);
+});
+
+test('a pinned child keeps its parent', t => {
+  const w = setUp(t); const { parent, node, own } = tree(w);
+  git(w.repo, 'merge', '-q', '--ff-only', 'moc/gộp');
+  pin(node, 'na/việc-n4', w.at);
+  const out = w.run(48);
+  assert.deepEqual(out.removed.map(r => r.path), [own]);
+  assert.deepEqual(out.kept, [{ path: node, reason: 'pinned' }, { path: parent, reason: 'child-worktree' }]);
+});
+
+test('a broken pin file removes nothing', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  for (const text of ['{', '[]', 'null']) {
+    fs.writeFileSync(w.pins, text);
+    for (const act of [() => w.run(48), () => w.look(48), () => pin(dir, 'x', w.at), () => unpin(dir, w.at)]) assert.throws(act, /bad file/);
+    assert.equal(fs.readFileSync(w.pins, 'utf8'), text);
+  }
+  assert.equal(fs.existsSync(dir), true);
+  assert.deepEqual(fs.readdirSync(path.dirname(w.pins)).filter(n => n.endsWith('.lock')), []);
+});
+
+test('a cleaning forgets pins of folders that are gone', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  const gone = path.join(w.root, 'không còn');
+  pin(dir, 'ext/ag-' + HEX, w.at); pin(gone, 'x', w.at);
+  const held = () => Object.keys(JSON.parse(fs.readFileSync(w.pins, 'utf8')));
+  w.run(1, { dryRun: true });
+  assert.deepEqual(held(), [dir, gone]);
+  w.run(1);
+  assert.deepEqual(held(), [dir]);
+});
+
+test('a pin waits for another to be written, and takes over a lock left behind', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  const lock = path.join(w.agents, '..', 'na-pins.lock');
+  fs.mkdirSync(lock);
+  assert.throws(() => pin(dir, 'x', w.at), /busy/);
+  assert.equal(fs.existsSync(w.pins), false);
+  const old = new Date(Date.now() - 11_000);
+  fs.utimesSync(lock, old, old);
+  assert.deepEqual(pin(dir, 'x', w.at), { pinned: true });
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('sizes are told in KB, null for what cannot be read', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  const { sizes: told } = sizes([dir, dir + '-không']);
+  assert.ok(told[dir] > 0);
+  assert.equal(told[dir + '-không'], null);
+});
+
+/** Runs the script the way the mod does: through sh, the path and all as arguments. */
+const SH = 'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/sbin" exec node "$0" "$@"';
+const file = path.join(path.dirname(fileURLToPath(import.meta.url)), 'clean.mjs');
+const cli = (w, ...args) => {
+  const env = { ...process.env, NA_AGENTS_DIR: w.agents, CLAUDE_CONFIG_DIR: path.join(w.root, 'config'), PATH: path.dirname(process.execPath) + ':' + process.env.PATH };
+  return spawnSync('/bin/sh', ['-c', SH, file, ...args], { encoding: 'utf8', env });
+};
+
+test('paths with spaces, quotes and Vietnamese letters go through the shell whole', t => {
+  const w = setUp(t, "dự 'án' $HOME \"NA\" "); const dir = w.ext(HEX);
+  const branch = 'ext/ag-' + HEX;
+  assert.equal(cli(w, '--pin', dir, '--branch', branch).stdout, '{"pinned":true}\n');
+  assert.deepEqual(JSON.parse(fs.readFileSync(w.pins, 'utf8')), { [dir]: { branch } });
+  const { stdout } = cli(w, '--list');
+  assert.equal(stdout.trimEnd().split('\n').length, 1);
+  assert.equal(of(JSON.parse(stdout), dir).isPinned, true);
+  assert.ok(JSON.parse(cli(w, '--sizes', dir).stdout).sizes[dir] > 0);
+  assert.equal(cli(w, '--unpin', dir).stdout, '{"pinned":false}\n');
+});
+
+test('arguments it does not know are refused, and nothing is removed', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  w.record('ag-' + HEX, { worktree: dir, updated: new Date(0).toISOString() });
+  const old = new Date(Date.now() - 48 * HOUR);
+  const gd = git(dir, 'rev-parse', '--absolute-git-dir');
+  for (const f of ['HEAD', 'index']) fs.utimesSync(path.join(gd, f), old, old);
+  for (const args of [['--x'], ['x'], ['--list', '--dry-run'], ['--pin', dir], ['--branch', 'b'], ['--unpin'], ['--sizes']]) {
+    const out = cli(w, ...args);
+    assert.deepEqual([out.status, out.stdout], [1, ''], args.join(' '));
+    assert.notEqual(out.stderr, '');
+  }
+  assert.equal(fs.existsSync(dir), true);
+  assert.equal(JSON.parse(cli(w).stdout).removed.length, 1); // it was ready to go
 });

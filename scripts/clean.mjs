@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 
 // Statuses meaning the run is finished; anything else counts as running.
 const DONE = new Set(['done', 'failed', 'cancelled', 'canceled', 'stopped', 'incomplete']);
@@ -12,6 +13,10 @@ const IN_PROGRESS = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_
 const THIRTY_MIN = 30 * 60 * 1000;
 const ONE_DAY = 24 * 60 * 60 * 1000;
 const LOCK_MS = 10 * 60 * 1000;
+// Writing the pins takes milliseconds: how long to wait for another writer, and
+// how old a lock must be to have been left behind.
+const PINS_WAIT_MS = 2000;
+const PINS_LOCK_MS = 10 * 1000;
 // Ignored folders a tool makes again; every other ignored file is saved first.
 const GENERATED = new Set(['node_modules', 'build', 'dist', 'target', 'obj', 'cache', '.cache', '.gradle', '.agents',
   '.alf', '.next', '.venv', 'venv', '__pycache__', 'DerivedData', 'Pods', 'Library', 'Temp', '.DS_Store']);
@@ -112,6 +117,57 @@ function readParents(file) {
 function writeParents(file, parents) {
   fs.writeFileSync(file + '.tmp', JSON.stringify(parents));
   fs.renameSync(file + '.tmp', file);
+}
+
+function pinsFile(agentsDir) { return path.join(agentsDir, '..', 'na-pins.json'); }
+
+// Folders the person keeps, by path: { branch }. Throws on a broken file, as
+// taking it for an empty one would let a cleaning remove them.
+function readPins(file) {
+  if (!fs.existsSync(file)) return {};
+  let pins;
+  try { pins = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) { throw new Error('bad file ' + file + ': ' + e.message); }
+  if (pins === null || typeof pins !== 'object' || Array.isArray(pins)) throw new Error('bad file ' + file);
+  return pins;
+}
+// The path may since hold another folder, on another branch: that is not kept.
+function isPinned(c, pins) { return pins[c.path]?.branch === c.branch; }
+
+// Changes the pins under a lock, as each open session may write them.
+function changePins(agentsDir, change) {
+  const file = pinsFile(agentsDir);
+  const lockDir = path.join(agentsDir, '..', 'na-pins.lock');
+  const until = Date.now() + PINS_WAIT_MS;
+  for (;;) {
+    try { fs.mkdirSync(lockDir); break; }
+    catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      let since = Date.now();
+      try { since = fs.statSync(lockDir).mtimeMs; } catch {} // given back just now
+      if (Date.now() - since > PINS_LOCK_MS) { try { fs.rmdirSync(lockDir); } catch {} }
+      else if (Date.now() > until) throw new Error('busy: ' + lockDir);
+      else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+  try {
+    const pins = readPins(file);
+    change(pins);
+    fs.writeFileSync(file + '.tmp', JSON.stringify(pins));
+    fs.renameSync(file + '.tmp', file);
+  } finally {
+    try { fs.rmdirSync(lockDir); } catch {}
+  }
+}
+
+// Keeps a folder from every cleaning until it is unpinned.
+export function pin(dir, branch, opts = {}) {
+  changePins(folders(opts).agentsDir, pins => { pins[rp(dir)] = { branch }; });
+  return { pinned: true };
+}
+export function unpin(dir, opts = {}) {
+  changePins(folders(opts).agentsDir, pins => { delete pins[rp(dir)]; });
+  return { pinned: false };
 }
 
 // The local branch a branch was cut from, as its reflog tells.
@@ -335,27 +391,40 @@ function acquireLock(lockDir, now) {
   return false;
 }
 
+// Where the run records and the stores of the mod are.
+function folders(opts) {
+  return {
+    agentsDir: opts.agentsDir ?? process.env.NA_AGENTS_DIR ?? path.join(os.homedir(), '.alf', 'aaa', 'external-agents'),
+    storeDir: opts.storeDir ??
+      path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'plugins', 'store'),
+  };
+}
+
 // Main entry. opts: { now, procs (process cwd list), commands (their
 // command lines), agentsDir, storeDir, dryRun }.
 export function clean(opts = {}) {
   const now = opts.now ?? Date.now();
   const procs = opts.procs ?? [];
-  const agentsDir = opts.agentsDir ?? process.env.NA_AGENTS_DIR ??
-    path.join(os.homedir(), '.alf', 'aaa', 'external-agents');
-  const storeDir = opts.storeDir ??
-    path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'plugins', 'store');
+  const { agentsDir, storeDir } = folders(opts);
   const parentsFile = path.join(agentsDir, '..', 'na-parents.json');
   const lockDir = path.join(agentsDir, '..', 'clean.lock');
   if (!acquireLock(lockDir, now)) return { removed: [], kept: [], busy: true };
   try {
     const records = readRecords(agentsDir); // throws on corrupt JSON: nothing removed
     const boards = readBoards(storeDir);
+    const pins = readPins(pinsFile(agentsDir));
     const cands = discover(records, readParents(parentsFile));
     if (opts.dryRun !== true) {
       writeParents(parentsFile, Object.fromEntries(cands.filter(c => c.kind !== 'run' && c.runs.length > 0)
         .map(c => [c.path, { branch: c.branch, runs: c.runs }])));
+      if (Object.keys(pins).some(p => !fs.existsSync(p))) {
+        // Only tidying: the next cleaning does it if another writer is at work.
+        try {
+          changePins(agentsDir, all => { for (const p of Object.keys(all)) if (!fs.existsSync(p)) delete all[p]; });
+        } catch {}
+      }
     }
-    const context = { records, boards, procs, commands: opts.commands ?? [], now, removedPaths: new Set() };
+    const context = { records, boards, pins, procs, commands: opts.commands ?? [], now, removedPaths: new Set(), statusOf: statusEntries };
     const removed = [], kept = [];
     // A folder goes after its children, so those that wait for one are tried again.
     for (let left = cands; left.length > 0;) {
@@ -386,6 +455,55 @@ export function clean(opts = {}) {
   }
 }
 
+// Every folder a cleaning looks at, with why it stays and what locks it.
+// Writes nothing and takes no lock, so it may run beside a cleaning.
+export function list(opts = {}) {
+  const now = opts.now ?? Date.now();
+  const { agentsDir, storeDir } = folders(opts);
+  const records = readRecords(agentsDir);
+  const context = {
+    records, boards: readBoards(storeDir), pins: readPins(pinsFile(agentsDir)),
+    procs: opts.procs ?? [], commands: opts.commands ?? [], now, removedPaths: new Set(),
+  };
+  const statuses = new Map(); // git status is slow in a big folder: asked once for each
+  context.statusOf = dir => {
+    if (!statuses.has(dir)) statuses.set(dir, statusEntries(dir));
+    return statuses.get(dir);
+  };
+  const cands = discover(records, readParents(path.join(agentsDir, '..', 'na-parents.json')));
+  return {
+    scannedAt: now,
+    folders: cands.map(c => {
+      let reason, lock, last = 0;
+      try {
+        lock = lockReason(c, context);
+        reason = keepReason(c, context) ?? lock;
+        last = lastActivity(c, records, context.statusOf(c.path) ?? []);
+      } catch (e) {
+        reason = lock = 'git-error: ' + (e.message || e);
+      }
+      return {
+        path: c.path, branch: c.branch, main: c.main, kind: c.kind,
+        jobs: [...new Set(c.runs.map(r => r.name).filter(Boolean))],
+        lastActivity: Math.round(last), reason, lock, isPinned: isPinned(c, context.pins),
+      };
+    }),
+  };
+}
+
+// Disk use in KB by folder, null for one that cannot be read.
+export function sizes(dirs) {
+  const told = {};
+  for (const dir of dirs) {
+    let out;
+    try { out = execFileSync('du', ['-sk', '--', dir], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); }
+    catch (e) { out = String(e.stdout || ''); } // du fails for one unreadable file, and still tells the sum
+    const m = /^(\d+)\s/.exec(out);
+    told[dir] = m ? Number(m[1]) : null;
+  }
+  return { sizes: told };
+}
+
 // An app may be at work in a folder with its own cwd elsewhere, as Unity is.
 function isNamedIn(command, dir) {
   for (let i = command.indexOf(dir); i >= 0; i = command.indexOf(dir, i + 1)) {
@@ -395,7 +513,9 @@ function isNamedIn(command, dir) {
   return false;
 }
 
-function keepReason(c, { records, boards, procs, commands, now, removedPaths }) {
+// Reasons that hold whatever the age of the folder, cheap to tell.
+function heldReason(c, { records, pins, procs, commands, removedPaths }) {
+  if (isPinned(c, pins)) return 'pinned';
   if (c.entry.locked || c.entry.prunable) return 'locked-or-prunable';
   const gd = tryGit(c.path, ['rev-parse', '--absolute-git-dir']);
   if (gd === null) return 'git-error';
@@ -406,14 +526,39 @@ function keepReason(c, { records, boards, procs, commands, now, removedPaths }) 
   for (const p of procs) if (inside(rp(p), c.path)) return 'process-cwd';
   if (commands.some(line => isNamedIn(line, c.path) || isNamedIn(line, c.entry.path))) return 'process-args';
   if ((c.children ?? []).some(p => !removedPaths.has(p))) return 'child-worktree';
+  return null;
+}
+
+// A backup would hold only the commit id of a repo nested in the folder.
+function hasNestedRepo(c, entries) {
+  return entries.some(e => {
+    try { return fs.lstatSync(path.join(c.path, e.p)).isDirectory(); } catch { return false; }
+  });
+}
+
+function isTooBigToSave(ignored) { return ignored.reduce((sum, f) => sum + f.size, 0) > SAVE_LIMIT; }
+
+// Why a folder must not go even when the person asks, or null.
+function lockReason(c, context) {
+  const held = heldReason(c, context);
+  if (held) return held;
+  const entries = context.statusOf(c.path);
+  if (entries === null) return 'git-error';
+  if (hasNestedRepo(c, entries)) return 'nested-repo';
+  if (c.kind === 'parent' && !isMerged(c, entries)) return 'unmerged-parent';
+  return isTooBigToSave(ignoredFiles(c)) ? 'large-ignored-files' : null;
+}
+
+// Why a cleaning leaves a folder there, or null.
+function keepReason(c, context) {
+  const { records, boards, now, statusOf } = context;
+  const held = heldReason(c, context);
+  if (held) return held;
   // Before git status, which is slow in a big folder.
   if (now - lastActivity(c, records, []) < THIRTY_MIN) return 'recent-activity';
-  const entries = statusEntries(c.path);
+  const entries = statusOf(c.path);
   if (entries === null) return 'git-error';
-  // A backup would hold only the commit id of a repo nested in the folder.
-  for (const e of entries) {
-    try { if (fs.lstatSync(path.join(c.path, e.p)).isDirectory()) return 'nested-repo'; } catch {}
-  }
+  if (hasNestedRepo(c, entries)) return 'nested-repo';
   const idle = now - lastActivity(c, records, entries);
   if (idle < THIRTY_MIN) return 'recent-activity';
   const isParent = c.kind === 'parent';
@@ -442,7 +587,7 @@ function removeCandidate(c, records, agentsDir, now, dryRun) {
   const entries = statusEntries(c.path) ?? [];
   let backup = null;
   const ignored = ignoredFiles(c);
-  if (ignored.reduce((sum, f) => sum + f.size, 0) > SAVE_LIMIT) return { reason: 'large-ignored-files' };
+  if (isTooBigToSave(ignored)) return { reason: 'large-ignored-files' };
   if (dryRun) {
     return { backup: isMerged(c, entries) ? null : 'would-back-up', saved: ignored.length ? ignored.map(f => f.rel) : null };
   }
@@ -450,8 +595,9 @@ function removeCandidate(c, records, agentsDir, now, dryRun) {
     backup = makeBackup(c, now);
     if (backup === null) return { reason: 'backup-failed' };
   }
-  // Re-read records and re-check rule 2 right before removing.
+  // Re-read what may have changed since the start, right before removing.
   if (runningInside(readRecords(agentsDir), c.path)) return { reason: 'running-run' };
+  if (isPinned(c, readPins(pinsFile(agentsDir)))) return { reason: 'pinned' };
   if (JSON.stringify(statusEntries(c.path)) !== JSON.stringify(entries)) return { reason: 'changed-meanwhile' };
   const saved = ignored.length ? saveIgnored(c, ignored, agentsDir, now) : null;
   // From the main tree: the folder itself is gone after the first command.
@@ -461,21 +607,44 @@ function removeCandidate(c, records, agentsDir, now, dryRun) {
   return { backup, saved };
 }
 
-// CLI: node scripts/clean.mjs [--dry-run]. Prints exactly one JSON line.
+// The folders processes are at work in, and their command lines.
+function processes() {
+  let out;
+  try { out = execFileSync('lsof', ['-a', '-d', 'cwd', '-Fn'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); }
+  catch (e) { out = String(e.stdout || ''); } // it fails for one unreadable process, and still tells the others
+  const procs = out.split('\n').filter(l => l[0] === 'n').map(l => l.slice(1));
+  if (procs.length === 0) throw new Error('lsof: no output');
+  const commands = execFileSync('ps', ['-axww', '-o', 'command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n');
+  return { procs, commands };
+}
+
+// A call without arguments cleans, so one it does not know must never pass for that.
+function main(args) {
+  const { values, positionals } = parseArgs({
+    args, allowPositionals: true,
+    options: {
+      'dry-run': { type: 'boolean' }, list: { type: 'boolean' }, sizes: { type: 'boolean' },
+      pin: { type: 'string' }, unpin: { type: 'string' }, branch: { type: 'string' },
+    },
+  });
+  const asked = ['dry-run', 'list', 'sizes', 'pin', 'unpin'].filter(name => values[name] !== undefined);
+  if (asked.length > 1) throw new Error('one of these at a time: ' + asked.map(name => '--' + name).join(' '));
+  if ((values.pin !== undefined) !== (values.branch !== undefined)) throw new Error('--pin and --branch go together');
+  if ([values.pin, values.unpin, values.branch].includes('')) throw new Error('empty argument');
+  if ((values.sizes === true) !== (positionals.length > 0)) throw new Error('--sizes and folders go together');
+  if (values.pin !== undefined) return pin(values.pin, values.branch);
+  if (values.unpin !== undefined) return unpin(values.unpin);
+  if (values.sizes) return sizes(positionals);
+  if (values.list) return list(processes());
+  return clean({ ...processes(), dryRun: values['dry-run'] === true });
+}
+
+// CLI: node scripts/clean.mjs [--dry-run | --list | --pin <folder> --branch <branch>
+// | --unpin <folder> | --sizes <folder>...]. Prints exactly one JSON line.
 const self = process.argv[1];
 if (self && rp(path.resolve(self)) === rp(fileURLToPath(import.meta.url))) {
-  const dryRun = process.argv.includes('--dry-run');
-  let procs = [];
   try {
-    const out = execFileSync('lsof', ['-a', '-d', 'cwd', '-Fn'], { encoding: 'utf8' });
-    procs = out.split('\n').filter(l => l[0] === 'n').map(l => l.slice(1));
-  } catch (e) {
-    procs = String(e.stdout || '').split('\n').filter(l => l[0] === 'n').map(l => l.slice(1));
-  }
-  const commands = execFileSync('ps', ['-axww', '-o', 'command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n');
-  if (procs.length === 0) { console.error('lsof: no output'); process.exit(1); }
-  try {
-    console.log(JSON.stringify(clean({ procs, commands, dryRun })));
+    console.log(JSON.stringify(main(process.argv.slice(2))));
   } catch (e) {
     console.error(String(e && e.message || e));
     process.exit(1);
