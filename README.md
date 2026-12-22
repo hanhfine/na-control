@@ -1,6 +1,6 @@
 # na-control
 
-Mod cho Claude Code: đổi mode của agent NA ngay trên ô chat, giữ queue ý tưởng và đưa kết quả của NA vào phiên con của từng việc và tự dọn thư mục job đã xong.
+Mod cho Claude Code: đổi mode của agent NA ngay trên ô chat, giữ queue ý tưởng và đưa kết quả của NA vào phiên con của từng việc, tự dọn thư mục job đã xong và cho xem, giữ hoặc xoá các thư mục đó.
 
 ## Cần có
 
@@ -38,7 +38,7 @@ Thanh trên ô chat có ba nút:
 Nút **Tạm dừng** giữ queue lại, nút **Queue** mở pane danh sách. Queue lưu riêng cho từng project. Lệnh tương đương:
 
 ```
-/na [claude|normal|idle|pause|resume|add <ý tưởng>]
+/na [claude|normal|idle|pause|resume|folders|add <ý tưởng>]
 ```
 
 ### Bảng task và số NA
@@ -108,6 +108,22 @@ git for-each-ref refs/na-cleaned
 ```bash
 git switch -c <nhánh mới> refs/na-cleaned/<tên>-<giờ>
 ```
+
+### Pane Thư mục NA
+
+Bấm dòng thư mục ở cuối pane NA, ví dụ `38 thư mục, 1 sẵn sàng dọn`, hoặc gõ `/na folders`. Pane liệt kê các thư mục NA tạo ra mà lượt tự dọn xét tới, kèm tên run, lý do còn giữ, dung lượng và lần hoạt động cuối. Thư mục của project đang mở luôn hiện; project khác gập lại, bấm tên để mở.
+
+| Nút | Làm gì |
+| --- | --- |
+| **Mở** | mở thư mục trong Finder |
+| **Giữ lại** / **Bỏ giữ** | không cho lượt tự dọn lẫn nút Xoá đụng tới thư mục; nhánh trong thư mục đổi thì hết hiệu lực. Giữ thư mục con thì thư mục cha cũng được giữ |
+| **Xoá** | hỏi lại rồi xoá ngay, không chờ đạt, gộp hay 24 giờ |
+
+Thư mục đang bị khoá không có nút **Xoá**, lý do ghi ngay trên dòng: NA hoặc chương trình khác đang dùng, đang merge/rebase, bị git khoá, có repo khác bên trong, tệp ngoài git quá 200 MB, được giữ lại, hoặc là thư mục cha chưa gộp hay còn thư mục con. Lúc xác nhận, script xét lại một lần nữa và từ chối nếu thư mục vừa bị khoá.
+
+Phần chưa gộp và tệp bị `.gitignore` bỏ qua được lưu như khi tự dọn: `refs/na-cleaned/<tên>-<giờ>` và `~/.alf/aaa/na-cleaned/<tên>-<giờ>/`. Danh sách giữ lại nằm ở `~/.alf/aaa/na-pins.json`.
+
+**Quét lại** đọc lại danh sách; khi pane đang mở thì mod tự quét mỗi phút. **Dọn ngay** chạy lượt tự dọn mà không chờ đủ 30 phút.
 
 ## Quy trình trong CLAUDE.md
 
