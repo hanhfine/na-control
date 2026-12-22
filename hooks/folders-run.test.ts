@@ -179,6 +179,19 @@ test('a failed scan keeps the last list and tells why', async () => {
   expect((await read($, folders)).folders).toEqual([])
 })
 
+test('sizes are read again after an hour', async () => {
+  const { $, world, count } = setUp()
+  world.listed = listOf('/x/ag-1')
+  world.panes = [{ id: 'na-folders', isPlaced: true }]
+  await tickFolders($)
+  world.now += 59 * MINUTE
+  await tickFolders($)
+  expect(count('--sizes')).toBe(1)
+  world.now += 2 * MINUTE
+  await tickFolders($)
+  expect(count('--sizes')).toBe(2)
+})
+
 test('sizes of folders that left are dropped', async () => {
   const { $, world } = setUp()
   world.panes = [{ id: 'na-folders', isPlaced: true }]

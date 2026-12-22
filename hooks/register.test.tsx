@@ -393,7 +393,7 @@ test('folders are read only while their pane is drawn', async ($, on) => {
   expect(countOf(world, '--list')).toBe(3)
 })
 
-test('sizes are read one folder a time, again after an hour', async ($, on) => {
+test('sizes are read one folder a time', async ($, on) => {
   const { world, clock } = await setUp($, on, 3_600_000)
   world.listed = listOf('/x/ag-1', '/x/ag-2')
   world.panes = OPEN
@@ -403,13 +403,6 @@ test('sizes are read one folder a time, again after an hour', async ($, on) => {
   await clock.advance(15_000)
   await clock.settle()
   expect(measured()).toEqual([['--sizes', '/x/ag-1'], ['--sizes', '/x/ag-2']])
-  world.listed = listOf('/x/ag-2')
-  await clock.advance(58 * MINUTE)
-  await clock.settle()
-  expect(measured().length).toBe(2)
-  await clock.advance(4 * MINUTE)
-  await clock.settle()
-  expect(measured().slice(2)).toEqual([['--sizes', '/x/ag-2']])
 })
 
 test('claude mode sends all to Claude alone and holds the queue', async ($, on) => {
