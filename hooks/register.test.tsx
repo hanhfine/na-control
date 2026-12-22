@@ -759,6 +759,12 @@ for (const surface of ['desktop', 'terminal'] as const) {
     await ui.unmount()
   })
 
+  test(`a lock behind a wait shows on ${surface}`, async ($, on) => {
+    const { ui, wordsOf } = await openPane($, on, surface, { ...A, reason: 'recent-activity', lock: 'nested-repo' })
+    expect(await wordsOf('folder-/x/ag-1')).toContain('Có repo khác nằm bên trong')
+    await ui.unmount()
+  })
+
   test(`removing on ${surface} asks first, one folder at a time`, async ($, on) => {
     const { world, ui, press, has, wordsOf } = await openPane($, on, surface, A, B)
     await press('remove-/x/ag-1')

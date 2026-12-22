@@ -1,7 +1,7 @@
 import type { EngineInterface, RenderInput } from 'claude-code'
 
 import type { Folder } from '../types'
-import { agoText, groupsOf, jobsText, reasonText, sizeText } from './folders'
+import { agoText, groupsOf, jobsText, sizeText, statusText } from './folders'
 import {
   cleanNow,
   FOLDERS_PANE,
@@ -9,6 +9,7 @@ import {
   readFolders,
   removeFolder,
   revealFolder,
+  rescan,
   scanFolders,
   setView,
 } from './folders-run'
@@ -83,7 +84,7 @@ export async function drawFolders($: Dollar, e: RenderInput<'Pane'>) {
           )}
         </Box>
         <Text color={muted}>
-          <Text color={reason === null ? accent : muted}>{reasonText(reason)}</Text>
+          <Text color={reason === null ? accent : muted}>{statusText(folder)}</Text>
           {rest.filter(part => part !== '').map(part => ` · ${part}`).join('')}
         </Text>
       </Box>
@@ -98,7 +99,7 @@ export async function drawFolders($: Dollar, e: RenderInput<'Pane'>) {
         </Text>
         {work === '' ? (
           <Box flexShrink={0} gap={2}>
-            {button('folders-scan', 'Quét lại', () => run($, scanFolders($, { isForced: true })))}
+            {button('folders-scan', 'Quét lại', () => run($, rescan($)))}
             {button('folders-clean', 'Dọn ngay', () => run($, cleanNow($)))}
           </Box>
         ) : (

@@ -27,6 +27,10 @@ const REASONS = new Map([
 export const reasonText = (reason: string | null): string =>
   reason === null ? 'Sẵn sàng dọn' : (REASONS.get(reason.split(':')[0] ?? '') ?? reason)
 
+/** What a row says: a lock comes first, as it is why the person cannot remove the folder. */
+export const statusText = ({ reason, lock }: Pick<Folder, 'reason' | 'lock'>): string =>
+  lock === null ? reasonText(reason) : [...new Set([reasonText(lock), reasonText(reason)])].join(' · ')
+
 const isText = (value: unknown) => typeof value === 'string'
 const isTextOrNull = (value: unknown) => value === null || isText(value)
 

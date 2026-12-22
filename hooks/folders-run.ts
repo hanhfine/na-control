@@ -122,10 +122,10 @@ async function endScan($: Dollar, mine: number): Promise<number | undefined> {
   return next !== undefined && next.startedAt !== mine ? next.startedAt : undefined
 }
 
-/** Reads the folders anew. A forced one that finds a scan under way has it run once more. */
-export async function scanFolders($: Dollar, { isForced = false }: { isForced?: boolean } = {}) {
+/** Reads the folders anew. A forced one that finds a scan under way has it run once more. Answers whether it read. */
+export async function scanFolders($: Dollar, { isForced = false }: { isForced?: boolean } = {}): Promise<boolean> {
   let mine = await claimScan($, isForced)
-  if (mine === undefined) return
+  if (mine === undefined) return false
 
   await update($, folderView, value => (value.work === '' ? { ...value, work: 'scan' as const } : value))
   let error = ''
@@ -134,8 +134,9 @@ export async function scanFolders($: Dollar, { isForced = false }: { isForced?: 
     try {
       const value = parseFolders(await runScript($, ['--list']))
       const scan = (await $.store.get('folders-scan')) as Scan
-      // One that took longer than its limit was taken over: its list is old.
-      if (scan.startedAt === mine) await $.store.set('folders', value)
+      // Its list is old if it took longer than its limit and was taken over, or if
+      // a folder changed meanwhile: the scan that follows tells then.
+      if (scan.startedAt === mine && !scan.isAgain) await $.store.set('folders', value)
     } catch (thrown) {
       error = SCAN_FAILED + messageOf(thrown)
     }
@@ -148,6 +149,26 @@ export async function scanFolders($: Dollar, { isForced = false }: { isForced?: 
     // What a removal said stays until the person acts again.
     error: error !== '' ? error : value.error.startsWith(SCAN_FAILED) ? '' : value.error,
   }))
+  return true
+}
+
+/** The scan a person asks for: when another is under way, this pane shows no work, so say it. */
+export async function rescan($: Dollar) {
+  if (await scanFolders($, { isForced: true })) return
+  if ((await read($, folderView)).work === '')
+    $.ui.toast('NA: đang có lượt quét khác, danh sách sẽ được cập nhật sau đó.')
+}
+
+/** Takes removed folders off the shared list: the next scan may be minutes away. */
+async function dropFolders($: Dollar, removed: readonly Removed[]) {
+  const gone = new Set(removed.map(one => one.path))
+  for (let attempt = 0; attempt < 10 && gone.size > 0; attempt += 1) {
+    const held = await $.store.get('folders', { isVersioned: true })
+    const value = held.value as Folders | undefined
+    if (value === undefined) return
+    const next = { ...value, folders: value.folders.filter(one => !gone.has(one.path)) }
+    if ((await $.store.set('folders', next, { ifVersion: held.version })).isSet) return showFolders($, next)
+  }
 }
 
 let isMeasuring = false
@@ -209,7 +230,9 @@ const cleanedText = (removed: readonly Removed[]) => {
 }
 
 async function clean($: Dollar) {
-  return JSON.parse(await runScript($, [])) as { removed: Removed[]; busy?: true }
+  const done = JSON.parse(await runScript($, [])) as { removed: Removed[]; busy?: true }
+  await dropFolders($, done.removed)
+  return done
 }
 
 /** Clears the worktrees NA runs left behind; the script decides which. */
@@ -270,6 +293,7 @@ export async function removeFolder($: Dollar, { path, branch }: Folder) {
         busy?: true
       }
       if (busy) return `${refused}đang dọn, thử lại sau.`
+      await dropFolders($, removed)
       const [one] = removed
       if (!one) return `${refused}${reasonText(kept[0]?.reason ?? 'not-found')}.`
       $.ui.toast(
@@ -291,7 +315,7 @@ export async function pinFolder($: Dollar, { path, branch }: Folder, isPinned: b
   } catch (error) {
     await setView($, { error: `Chưa ${isPinned ? 'giữ' : 'bỏ giữ'} được ${nameOf(path)}: ${messageOf(error)}` })
   }
-  await scanFolders($, { isForced: true })
+  await rescan($)
 }
 
 export async function revealFolder($: Dollar, { path }: Folder) {

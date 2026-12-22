@@ -3,7 +3,7 @@ import { expect, test } from 'claude-code/testing'
 
 import type { Folder } from '../types'
 import {
-  cleanIfDue, cleanNow, folders, folderSizes, folderView, pinFolder, removeFolder, resetFolders, revealFolder, scanFolders,
+  cleanIfDue, cleanNow, folders, folderSizes, folderView, pinFolder, removeFolder, rescan, resetFolders, revealFolder, scanFolders,
   tickFolders,
 } from './folders-run'
 
@@ -215,6 +215,56 @@ test('a session sees what another one scanned, its own pane closed', async () =>
   expect(await read($, folderSizes)).toEqual({ '/x/ag-1': { kb: 5, at: 1 } })
   expect([count('--list'), count('--sizes')]).toEqual([0, 0])
   expect(world.toasts).toEqual([])
+})
+
+test('a scan older than a removal does not bring the folder back', async () => {
+  const { $, world, hold } = setUp()
+  world.listed = listOf('/x/ag-1', '/x/ag-2')
+  await scanFolders($)
+  const paths = async () => [
+    (await read($, folders)).folders.map(one => one.path),
+    (await $.store.get('folders')).folders.map((one: Folder) => one.path),
+  ]
+  const release = hold()
+  const scan = scanFolders($, { isForced: true })
+  await settle()
+  world.answer = '{"removed":[{"path":"/x/ag-1","backup":null,"saved":null}],"kept":[]}'
+  await removeFolder($, FOLDER)
+  // Gone at once, the scan still under way.
+  expect(await paths()).toEqual([['/x/ag-2'], ['/x/ag-2']])
+  release()
+  const releaseNext = hold()
+  await settle()
+  expect(await paths()).toEqual([['/x/ag-2'], ['/x/ag-2']])
+  world.listed = listOf('/x/ag-2')
+  releaseNext()
+  await scan
+  expect(await paths()).toEqual([['/x/ag-2'], ['/x/ag-2']])
+})
+
+test('a cleaning takes its folders off the list at once', async () => {
+  const { $, world, hold } = setUp()
+  world.listed = listOf('/x/ag-1', '/x/ag-2')
+  await scanFolders($)
+  world.cleaned = '{"removed":[{"path":"/x/ag-2","backup":null,"saved":null}],"kept":[]}'
+  const release = hold()
+  const cleaning = cleanNow($)
+  await settle()
+  expect((await read($, folders)).folders.map(one => one.path)).toEqual(['/x/ag-1'])
+  release()
+  await cleaning
+})
+
+test('a scan that must wait for another session says so', async () => {
+  const { $, world, count } = setUp()
+  await $.store.set('folders-scan', { startedAt: world.now - MINUTE, finishedAt: 0, isAgain: false })
+  await rescan($)
+  expect(count('--list')).toBe(0)
+  expect(world.toasts).toEqual(['NA: đang có lượt quét khác, danh sách sẽ được cập nhật sau đó.'])
+  world.now += 5 * MINUTE
+  await rescan($)
+  expect(count('--list')).toBe(1)
+  expect(world.toasts.length).toBe(1)
 })
 
 test('a removal tells where the work went, or why it was refused', async () => {

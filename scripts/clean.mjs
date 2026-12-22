@@ -322,27 +322,32 @@ function fmtTs(now) {
   return p(d.getFullYear()) + p(d.getMonth() + 1) + p(d.getDate()) + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
 }
 
-// Backup unmerged state into refs/na-cleaned/<name>-<ts> via a temp index.
-function makeBackup(c, now) {
+// All the folder holds now, tracked or not, as a git tree made with a temp index.
+function treeOf(c) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'na-clean-'));
+  try {
+    const env = { GIT_INDEX_FILE: path.join(tmp, 'index') };
+    git(c.path, ['read-tree', 'HEAD'], env);
+    git(c.path, ['add', '-A'], env);
+    return git(c.path, ['write-tree'], env).trim();
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+}
+
+// Keeps unmerged work as refs/na-cleaned/<name>-<ts>.
+function makeBackup(c, tree, now) {
   // Characters a ref name refuses would leave the folder there for good.
   const name = path.basename(c.path).replace(/[^\p{L}\p{N}_-]+/gu, '-');
   const ref = 'refs/na-cleaned/' + name + '-' + fmtTs(now);
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'na-clean-'));
+  const env = {
+    GIT_AUTHOR_NAME: 'na-clean', GIT_AUTHOR_EMAIL: 'na-clean@localhost',
+    GIT_COMMITTER_NAME: 'na-clean', GIT_COMMITTER_EMAIL: 'na-clean@localhost',
+  };
   try {
-    const env = {
-      GIT_INDEX_FILE: path.join(tmp, 'index'),
-      GIT_AUTHOR_NAME: 'na-clean', GIT_AUTHOR_EMAIL: 'na-clean@localhost',
-      GIT_COMMITTER_NAME: 'na-clean', GIT_COMMITTER_EMAIL: 'na-clean@localhost',
-    };
-    git(c.path, ['read-tree', 'HEAD'], env);
-    git(c.path, ['add', '-A'], env);
-    const tree = git(c.path, ['write-tree'], env).trim();
     const commit = git(c.path, ['commit-tree', tree, '-p', 'HEAD'], env).trim();
     git(c.path, ['update-ref', ref, commit, '0'.repeat(commit.length)]); // never over an older one
     if (git(c.path, ['rev-parse', ref]).trim() !== commit) return null;
     return ref;
   } catch { return null; }
-  finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
 // Files in ignored paths that no tool makes again and the main tree lacks.
@@ -627,15 +632,21 @@ function removeCandidate(c, records, agentsDir, now, dryRun) {
   if (dryRun) {
     return { backup: isMerged(c, entries) ? null : 'would-back-up', saved: ignored.length ? ignored.map(f => f.rel) : null };
   }
+  let tree = null;
+  if (entries.length > 0 || !isMerged(c, entries)) {
+    try { tree = treeOf(c); } catch { return { reason: 'backup-failed' }; }
+  }
   if (!isMerged(c, entries)) {
-    backup = makeBackup(c, now);
+    backup = makeBackup(c, tree, now);
     if (backup === null) return { reason: 'backup-failed' };
   }
   // Re-read what may have changed since the start, right before removing.
   if (runningInside(readRecords(agentsDir), c.path)) return { reason: 'running-run' };
   if (isPinned(c, readPins(pinsFile(agentsDir)))) return { reason: 'pinned' };
-  if (JSON.stringify(statusEntries(c.path)) !== JSON.stringify(entries)) return { reason: 'changed-meanwhile' };
   const saved = ignored.length ? saveIgnored(c, ignored, agentsDir, now) : null;
+  if (JSON.stringify(statusEntries(c.path)) !== JSON.stringify(entries)) return { reason: 'changed-meanwhile' };
+  // The status is the same for a file edited twice; its content is not.
+  if (entries.length > 0 && treeOf(c) !== tree) return { reason: 'changed-meanwhile' };
   // From the main tree: the folder itself is gone after the first command.
   git(c.main, ['worktree', 'remove', '--force', c.path]);
   // The branch of a parent folder may be the person's, and costs nothing to keep.
@@ -645,12 +656,16 @@ function removeCandidate(c, records, agentsDir, now, dryRun) {
 
 // The folders processes are at work in, and their command lines.
 function processes() {
+  // Without a UTF-8 locale both print other letters as codes, and no path with them would match.
+  const env = { ...process.env, LC_ALL: 'en_US.UTF-8' };
   let out;
-  try { out = execFileSync('lsof', ['-a', '-d', 'cwd', '-Fn'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); }
+  try { out = execFileSync('lsof', ['-a', '-d', 'cwd', '-Fn'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); }
   catch (e) { out = String(e.stdout || ''); } // it fails for one unreadable process, and still tells the others
   const procs = out.split('\n').filter(l => l[0] === 'n').map(l => l.slice(1));
   if (procs.length === 0) throw new Error('lsof: no output');
-  const commands = execFileSync('ps', ['-axww', '-o', 'command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n');
+  // Not this process: the folder to remove is among its own arguments.
+  const commands = execFileSync('ps', ['-axww', '-o', 'pid=,command='], { env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+    .split('\n').filter(line => parseInt(line, 10) !== process.pid);
   return { procs, commands };
 }
 

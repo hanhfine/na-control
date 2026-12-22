@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Folder } from '../types'
-import { agoText, groupsOf, isOfProject, jobsText, parseFolders, reasonText, sizeText, summaryOf } from './folders'
+import { agoText, groupsOf, isOfProject, jobsText, parseFolders, reasonText, sizeText, statusText, summaryOf } from './folders'
 
 const folder = (path: string, rest: Partial<Folder> = {}): Folder => ({
   path, branch: 'b', main: '/w/app', kind: 'run', jobs: [], reason: null, lock: null, isPinned: false, lastActivity: 0, ...rest,
@@ -83,4 +83,13 @@ test('a result of another shape is an error, not half a list', () => {
   const { path: _, ...noPath } = folder('/a')
   for (const bad of ['', 'x', 'null', '{}', '{"scannedAt":5}', JSON.stringify({ scannedAt: 5, folders: [folder('/a'), noPath] }), JSON.stringify({ scannedAt: 5, folders: [null] }), JSON.stringify({ scannedAt: 5, folders: [{ ...folder('/a'), jobs: 'a' }] })])
     expect(() => parseFolders(bad)).toThrow()
+})
+
+test('a row tells its lock first, then what it waits for', () => {
+  expect(statusText({ reason: null, lock: null })).toBe('Sẵn sàng dọn')
+  expect(statusText({ reason: 'job-open', lock: null })).toBe('Nút chưa đạt trên bảng task')
+  expect(statusText({ reason: 'pinned', lock: 'pinned' })).toBe(reasonText('pinned'))
+  expect(statusText({ reason: 'recent-activity', lock: 'nested-repo' })).toBe(
+    'Có repo khác nằm bên trong · Vừa có hoạt động, chờ 30 phút',
+  )
 })

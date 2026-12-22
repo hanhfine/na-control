@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -512,4 +512,51 @@ test('the command removes one folder, and needs its branch', t => {
   const { stdout } = cli(w, '--remove', dir, '--branch', 'ext/ag-' + HEX);
   assert.equal(stdout, JSON.stringify({ removed: [{ path: dir, backup: null, saved: null }], kept: [] }) + '\n');
   assert.equal(fs.existsSync(dir), false);
+});
+
+// Without a UTF-8 locale ps and lsof garble the letters of a path; an app from the Dock has none.
+for (const locale of ['', 'en_US.UTF-8']) {
+  const env = w => ({ ...process.env, LANG: locale, LC_ALL: locale, NA_AGENTS_DIR: w.agents, CLAUDE_CONFIG_DIR: path.join(w.root, 'config') });
+  const command = (w, ...args) => JSON.parse(spawnSync(process.execPath, [file, ...args], { encoding: 'utf8', env: env(w) }).stdout);
+
+  test('the command does not take itself for a user of the folder, locale ' + (locale || 'none'), t => {
+    for (const name of ['na-plain-', 'dọn thử ']) {
+      const w = setUp(t, name); const dir = w.na('x');
+      const out = command(w, '--remove', dir, '--branch', 'na/x');
+      assert.deepEqual([out.removed.map(r => r.path), out.kept], [[dir], []]);
+    }
+  });
+
+  test('a program at work in a folder keeps it, locale ' + (locale || 'none'), async t => {
+    const w = setUp(t); const dir = w.ext(HEX);
+    const refusal = async (args, options) => {
+      const child = spawn(process.execPath, ['-e', 'console.log(1); setInterval(() => {}, 1000)', ...args], { stdio: ['ignore', 'pipe', 'ignore'], ...options });
+      try {
+        await new Promise(resolve => child.stdout.once('data', resolve));
+        return why(command(w, '--remove', dir, '--branch', 'ext/ag-' + HEX));
+      } finally { child.kill(); }
+    };
+    assert.deepEqual(await refusal([], { cwd: dir }), ['process-cwd']);
+    assert.deepEqual(await refusal([dir], { cwd: w.root }), ['process-args']);
+    assert.equal(fs.existsSync(dir), true);
+  });
+}
+
+test('an edit made during a removal keeps the folder', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'one\n');
+  // Saves the file again right after the backup is written.
+  const bin = path.join(w.root, 'bin'); fs.mkdirSync(bin);
+  const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+"${real}" "$@"; code=$?
+case "$*" in "update-ref refs/na-cleaned/"*) echo two > "${dir}/a.txt";; esac
+exit $code
+`, { mode: 0o755 });
+  const { PATH } = process.env;
+  t.after(() => { process.env.PATH = PATH; });
+  process.env.PATH = bin + ':' + PATH;
+  const out = w.drop(dir, 'ext/ag-' + HEX);
+  assert.deepEqual(why(out), ['changed-meanwhile']);
+  assert.equal(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'two\n');
 });
