@@ -671,7 +671,12 @@ export const register: Register = on => {
         <Box flexDirection="column">
           <Box justifyContent="space-between" gap={1}>
             <Text color={muted}>n{task.node}</Text>
-            {progress.text && <Text color={tones[progress.kind]}>{progress.text}</Text>}
+            {progress.text && (
+              <Box alignItems="center" flexShrink={0}>
+                {progress.kind === 'live' && icon('spin', accent)}
+                <Text color={tones[progress.kind]}>{progress.text}</Text>
+              </Box>
+            )}
           </Box>
           <Text>{task.title}</Text>
           {!isPassed && folds.card !== key && (

@@ -54,6 +54,8 @@ Mỗi việc là một dòng tiến độ, ví dụ `đạt 3/7 · gộp 1/6 · 
 | Review | NA đang review, đang chờ Claude, hoặc cần bạn quyết (viền đỏ) |
 | Đạt | Claude đã xác nhận đạt |
 
+Thẻ có NA đang chạy hiện vòng xoay cạnh số NA đang làm (`1 NA`) hoặc số reviewer đã xong (`xong 2/5`). Trên terminal vòng này đứng yên.
+
 Thẻ tự chuyển cột theo run NA và báo cáo của Claude, không kéo thả được. Nút gộp do Claude làm nên không có thẻ, chỉ đếm ở số "gộp". Pane hẹp thì các cột xếp chồng và cột trống được ẩn.
 
 Thẻ chưa đạt ghi số NA, ví dụ `1 làm · 5 review`. Bấm vào thẻ để hiện hai bộ nút − / +:

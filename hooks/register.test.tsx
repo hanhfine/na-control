@@ -454,3 +454,24 @@ test('each session has its own tasks', async ($, on) => {
   expect(await ui.find({ key: 'card-ocr-n1' })).toBeDefined()
   await ui.unmount()
 })
+
+for (const surface of ['desktop', 'terminal'] as const)
+  test(`only a card with a live run spins on ${surface}`, async ($, on) => {
+    const { world, clock } = await setUp($, on)
+    await board($, 'a', [
+      { node: 'n1', title: 'Gốc' },
+      { node: 'n2', title: 'Làm' },
+      { node: 'n6', title: 'Soát' },
+      { node: 'n7', title: 'Chờ' },
+    ])
+    world.list =
+      'ag-1  running  0m  lặng 0m  -  a-n2\nag-2  running  0m  lặng 0m  -  a-n6-r1\nag-3  done  0m  lặng 0m  -  a-n7'
+    await clock.advance(15_000)
+    const ui = await $.ui.mount({ ...PANE, surface } as any)
+    const spins = async (node: number) =>
+      /animateTransform|◐/.test(JSON.stringify(await ui.find({ key: `card-a-n${node}` })))
+    expect(await spins(2)).toBe(true)
+    expect(await spins(6)).toBe(true)
+    expect(await spins(7)).toBe(false)
+    await ui.unmount()
+  })
