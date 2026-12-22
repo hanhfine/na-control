@@ -83,12 +83,12 @@ Khoảng 30 phút một lần khi có phiên Claude đang mở, mod chạy `scri
 
 | Thư mục | Xoá khi |
 | --- | --- |
-| NA làm một run trong đó, hoặc Claude tạo cho một nút (`na-…`, nhánh `na/…`) | run xong, nút đã "đạt" trên bảng task, đã gộp vào nhánh khác |
+| NA làm một run trong đó, hoặc Claude tạo cho một nút (`na-…`, nhánh `na/…`) | run xong và nút đã "đạt" trên bảng task; phần chưa gộp được lưu trước khi xoá |
 | Thư mục cha: NA xuất phát từ đó, hoặc nhánh của nút được tách ra từ đó | mọi nút của việc đã "đạt", các thư mục con đã dọn, đã gộp vào nhánh của repo gốc, `main`, `master` hoặc nhánh nó được tách ra |
 
 - **Luôn giữ** khi còn run hoặc chương trình dùng thư mục, vừa có hoạt động trong 30 phút, đang merge/rebase, bị khoá, hoặc nút đang "bị chặn".
-- **Nút chưa đạt hoặc phần chưa gộp** được giữ tới 24 giờ kể từ lần hoạt động cuối, rồi phần chưa gộp được lưu vào `refs/na-cleaned/<tên>-<giờ>` trước khi xoá. Riêng thư mục cha thì không bao giờ xoá khi chưa gộp, và nhánh của nó luôn được giữ.
-- **Việc không có trên bảng task** thì xét theo đã gộp; thư mục cha còn phải nằm yên 24 giờ.
+- **Nút chưa đạt** được giữ tới 24 giờ kể từ lần hoạt động cuối. Phần chưa gộp luôn được lưu vào `refs/na-cleaned/<tên>-<giờ>` trước khi xoá. Riêng thư mục cha thì không bao giờ xoá khi chưa gộp, và nhánh của nó luôn được giữ.
+- **Việc không có trên bảng task** thì xoá khi đã gộp, chưa gộp thì chờ 24 giờ; thư mục cha còn phải nằm yên 24 giờ.
 - **Tệp bị `.gitignore` bỏ qua** mà repo gốc không có bản giống hệt được chép vào `~/.alf/aaa/na-cleaned/<tên>-<giờ>/`; hơn 200 MB thì giữ nguyên thư mục. Các thư mục sinh lại được như `node_modules`, `build`, `dist`, `.gradle`, `Library` thì không lưu.
 - **Worktree không dính tới NA** thì không đụng tới.
 - Gộp kiểu squash không được nhận ra là đã gộp.

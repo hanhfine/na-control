@@ -145,6 +145,21 @@ test('a node Claude has not passed keeps its folder a day, a blocked one for goo
   assert.deepEqual(w.run(1).removed.map(r => r.path), [dir]);
 });
 
+test('a passed node goes without the day, what main lacks of it in a backup', t => {
+  const w = setUp(t); const dir = w.ext(HEX);
+  w.record('ag-' + HEX, { worktree: dir, session: 's', name: 'việc-n4' });
+  w.commit(dir, 'a.txt', 'before the merge changed it\n');
+  fs.writeFileSync(path.join(dir, '.leaf-ready'), 'x\n');
+  w.board({ 2: 'todo', 4: 'todo' });
+  assert.deepEqual(why(w.run(1)), ['job-open']);
+  w.board({ 2: 'todo', 4: 'passed' });
+  assert.deepEqual(why(w.run(0.4)), ['recent-activity']);
+  const [{ backup }] = w.run(1).removed;
+  assert.equal(fs.existsSync(dir), false);
+  assert.equal(git(w.repo, 'show', backup + ':a.txt'), 'before the merge changed it');
+  assert.equal(git(w.repo, 'show', backup + ':.leaf-ready'), 'x');
+});
+
 /** A folder of any name, a node folder cut from it, and the run's own folder. */
 const tree = w => {
   const parent = w.linked('gộp-chung', 'moc/gộp', 'main');

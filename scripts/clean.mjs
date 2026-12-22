@@ -612,7 +612,9 @@ function keepReason(c, context) {
     if (!isMerged(c, entries)) return 'unmerged-parent';
     return hasCommits(c) ? null : 'not-started';
   }
-  if (idle < ONE_DAY && !isMerged(c, entries)) return 'unmerged-recent';
+  // A passed node was reviewed; main seldom has it to the letter, as merging edits it
+  // and leaves its marker files out. A backup keeps the rest.
+  if (idle < ONE_DAY && state !== 'passed' && !isMerged(c, entries)) return 'unmerged-recent';
   // Claude makes its folders before handing them out: one with no commit may be waiting.
   if (idle < ONE_DAY && c.kind === 'node' && entries.length === 0 && !hasCommits(c)) return 'not-started';
   return null;
