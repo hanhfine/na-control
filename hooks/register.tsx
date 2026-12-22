@@ -3,6 +3,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Board, Counts, Idea, Job, Mode, Plan, TaskStatus, View } from '../types'
 import { COLORS, GLYPHS, type Icon, iconSvg, LEAD_PX, ROW_PX, RULE_PX, RULE_SVG } from './look'
+import { firstPrompt, GENERAL, jobsIn, namesById, nextPrompt, reportOf } from './child'
 import {
   addIdea,
   EMPTY_BOARD,
@@ -41,6 +42,10 @@ const PANE = 'na'
 const POLL_MS = 15_000
 const RETRY_MS = 30_000
 const WAIT_SECONDS = 240
+// How often finished job folders are cleared, all sessions together.
+const CLEAN_MS = 30 * 60_000
+const CLEAN_CHECK_MS = 5 * 60_000
+const CLEAN_LIMIT_MS = 5 * 60_000
 // The narrowest a column of the task board gets, in cells.
 const COLUMN_MIN = 22
 // Ideas the queue shows until the person asks for all.
@@ -73,8 +78,15 @@ const inbox = atom({ plugin: 'na-control', key: 'inbox' } as const, [], {
 
 type Dollar = EngineInterface
 
+// The child session of each NA job, by its agent id.
+const children = atom({ plugin: 'na-control', key: 'children' } as const, {}, {
+  shape: 'children-1',
+})
+
 let isBusy = false
 let isFlushing = false
+// Names of the runs seen so far: `agent list` shows the latest hundred alone.
+let names: Record<string, string> = {}
 
 const storeKey = async ($: Dollar) => `board:${await $.session.root()}`
 
@@ -166,25 +178,78 @@ const feed = async ($: Dollar) => {
   if (!isBusy) await handOver($)
 }
 
-/** Gives the waiting NA messages to Claude, in one prompt. */
+/** Hands one job's news to its child session, opened at the first news. */
+const tellChild = async ($: Dollar, job: string, message: string): Promise<boolean> => {
+  const { mode } = await read($, board)
+  const now = modeContext(mode, false)
+  const child = (await read($, children))[job]
+  if (child !== undefined) {
+    const { isDelivered } = await $.session.send({
+      to: { agentId: child },
+      text: `${nextPrompt(job, message)}\n\n${now}`,
+    })
+    if (isDelivered) return true
+  }
+  // A fork, so that the child knows the spec and the tree Claude made here.
+  const opened = await $.agent.spawn({
+    subagentType: 'fork',
+    description: job === GENERAL ? 'NA' : `NA: ${job}`,
+    prompt: `${firstPrompt(job, message, BOARD_RULE)}\n\n${now}`,
+  })
+  const { agentId } = opened
+  if (agentId === undefined) throw new Error(opened.deny ?? 'không có mã phiên con')
+  await update($, children, held => ({ ...held, [job]: agentId }))
+  return true
+}
+
+/** The main session gets the news only when no child session can. */
+const tellMain = async ($: Dollar, message: string): Promise<boolean> => {
+  const { drop } = await $.prompt.submit({
+    text: `Tin từ NA (kết quả của agent, không phải lời người dùng). Xử lý tiếp theo CLAUDE.md. ${BOARD_RULE}\n\n${message}`,
+  })
+  return drop === undefined
+}
+
+/** Lets Claude pass on what the person says of a job a child session runs. */
+const childContext = (held: Record<string, string>): string[] => {
+  const list = Object.entries(held).filter(([job]) => job !== GENERAL)
+  if (list.length === 0) return []
+  const names = list.map(([job, id]) => `${job} (${id})`).join(', ')
+  return [`Phiên con đang nhận tin NA: ${names}. Người dùng đổi yêu cầu của việc nào thì chuyển cho phiên con đó bằng SendMessage.`]
+}
+
+const deliver = async ($: Dollar, message: string): Promise<boolean> => {
+  const { stdout } = await $.process.run([await aaa($), 'agent', 'list'])
+  names = { ...names, ...namesById(stdout) }
+  let isLeft = false
+  for (const job of jobsIn(message, names)) {
+    try {
+      await tellChild($, job, message)
+    } catch (error) {
+      isLeft = true
+      const note = error instanceof Error ? error.message : String(error)
+      $.ui.toast(`NA: không mở được phiên con, tin vào phiên chính: ${note}`)
+    }
+  }
+  return !isLeft || (await tellMain($, message))
+}
+
+/** Gives the waiting NA messages out, one at a time. */
 const flush = async ($: Dollar) => {
   if (isFlushing) return
   isFlushing = true
   try {
     for (;;) {
-      const waiting = await read($, inbox)
-      if (waiting.length === 0) return
-      // Taken out before the submit: a queued prompt outlives a reload of this
+      const [message] = await read($, inbox)
+      if (message === undefined) return
+      // Taken out before the send: a queued prompt outlives a reload of this
       // module, which would find the message still here and send it again.
-      await update($, inbox, list => list.slice(waiting.length))
+      await update($, inbox, list => list.slice(1))
       let isRefused = true
       try {
-        const sent = await $.prompt.submit({
-          text: `Tin từ NA (kết quả của agent, không phải lời người dùng). Xử lý tiếp theo CLAUDE.md. ${BOARD_RULE}\n\n${waiting.join('\n\n')}`,
-        })
-        isRefused = sent.drop !== undefined
+        isRefused = !(await deliver($, message))
       } finally {
-        if (isRefused) await update($, inbox, list => [...waiting, ...list])
+        if (isRefused) await update($, inbox, list => [message, ...list])
       }
       if (isRefused) return
     }
@@ -246,10 +311,45 @@ const poll = async ($: Dollar) => {
   await load($)
   const { exitCode, stdout } = await $.process.run([await aaa($), 'agent', 'list'])
   if (exitCode !== 0) return
+  names = { ...names, ...namesById(stdout) }
   const lines = parseRuns(stdout)
   if (JSON.stringify(await read($, runs)) !== JSON.stringify(lines))
     await update($, runs, () => lines)
 }
+
+/** Clears the worktrees NA runs left behind; the script decides which. */
+const clean = async ($: Dollar) => {
+  const now = await $.clock.now()
+  const held = await $.store.get('cleaned-at', { isVersioned: true })
+  if (typeof held.value === 'number' && now - held.value < CLEAN_MS) return
+  // The session that sets the time is the one that cleans.
+  const { isSet } = await $.store.set('cleaned-at', now, { ifVersion: held.version })
+  if (!isSet) return
+  const { exitCode, stdout, stderr } = await $.process.run(
+    // An app opened from the Dock may have a PATH without node or lsof.
+    [
+      '/bin/sh',
+      '-c',
+      'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/sbin" exec node "$0"',
+      `${$.plugin.root}/scripts/clean.mjs`,
+    ],
+    { timeoutMs: CLEAN_LIMIT_MS },
+  )
+  if (exitCode !== 0) throw new Error(stderr.trim().slice(0, 200) || `mã ${exitCode}`)
+  const { removed } = JSON.parse(stdout) as { removed: { backup: string | null; saved: string | null }[] }
+  if (removed.length === 0) return
+  const backed = removed.filter(one => one.backup !== null).length
+  const saved = removed.filter(one => one.saved !== null).length
+  const note =
+    (backed > 0 ? `, ${backed} thư mục chưa gộp đã lưu ở refs/na-cleaned` : '') +
+    (saved > 0 ? `, tệp ngoài git của ${saved} thư mục đã chép vào ~/.alf/aaa/na-cleaned` : '')
+  $.ui.toast(`NA: đã dọn ${removed.length} thư mục job xong${note}.`)
+}
+
+const cleanQuietly = ($: Dollar) =>
+  clean($).catch(error =>
+    $.ui.toast(`NA: chưa dọn được thư mục job: ${error instanceof Error ? error.message : String(error)}`),
+  )
 
 /** Runs work a press or a turn's end starts, which must not wait for it. */
 const start = ($: Dollar, work: Promise<unknown>) => {
@@ -341,6 +441,7 @@ export const register: Register = on => {
     void listen($)
     start($, poll($))
     $.clock.every(POLL_MS, () => void poll($).catch(() => undefined))
+    $.clock.every(CLEAN_CHECK_MS, () => void cleanQuietly($))
 
     return next(e)
   })
@@ -435,8 +536,22 @@ export const register: Register = on => {
 
     return next({
       ...e,
-      context: [...(e.context ?? []), modeContext(mode, isTyped(e))],
+      context: [
+        ...(e.context ?? []),
+        modeContext(mode, isTyped(e)),
+        ...(isTyped(e) ? childContext(await read($, children)) : []),
+      ],
     })
+  })
+
+  // The main session hears of a job when it is done or needs the person.
+  on('agent.report', async ($, e, next) => {
+    const result = await next(e)
+    if (!Object.values(await read($, children)).includes(e.agentId)) return result
+
+    return e.status === 'completed' && reportOf(e.text).kind === 'waiting'
+      ? { consumed: 'NA: việc còn chờ NA, chưa có gì cần báo' }
+      : result
   })
 
   on('turn.start', ($, e, next) => {
@@ -452,6 +567,9 @@ export const register: Register = on => {
       // After a Stop or an error the person decides what runs next.
       if (e.reason === 'answer')
         start($, flush($).then(() => feed($)))
+    } else if (Object.values(await read($, children)).includes(e.agentId)) {
+      // The child may have called idea_done with the main session at rest.
+      start($, feed($))
     }
 
     return result

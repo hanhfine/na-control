@@ -37,11 +37,31 @@ const BAND = {
 const type = ($: any, text: string, rest = {}) =>
   $.prompt.submit({ text, wait: false, origin: { kind: 'composer' }, ...rest })
 
-type World = { prompts: string[]; news: string[]; refuse: boolean; hold: boolean; session: string; list: string }
+type World = {
+  prompts: string[]
+  news: string[]
+  refuse: boolean
+  hold: boolean
+  session: string
+  list: string
+  /** Child sessions opened, and what was sent to each afterwards. */
+  spawned: { subagentType?: string; prompt: string }[]
+  sent: { to: string; text: string }[]
+  noSpawn: boolean
+  gone: string[]
+  /** What the cleaning script prints, its runs and the toasts. */
+  cleaned: string
+  cleans: number
+  toasts: string[]
+}
 
 /** Stands for the engine and the `aaa` CLI beneath the mod. */
-const setUp = async ($: any, on: any) => {
-  const world: World = { prompts: [], news: [], refuse: false, hold: false, session: 'session-1', list: '' }
+const setUp = async ($: any, on: any, tick = 1000) => {
+  const world: World = {
+    prompts: [], news: [], refuse: false, hold: false, session: 'session-1', list: '',
+    spawned: [], sent: [], noSpawn: false, gone: [],
+    cleaned: '{"removed":[],"kept":[]}', cleans: 0, toasts: [],
+  }
   const clock = mock.clock(on)
   mock.store(on)
   mock.env(on, { HOME: '/home/me' })
@@ -49,20 +69,46 @@ const setUp = async ($: any, on: any) => {
   on('tool.register', () => ({ value: { tool: 'mcp__na-control__idea_done' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_: unknown, e: any) => {
+    world.toasts.push(e.text)
+    return { value: undefined }
+  })
   on('session.root', () => ({ value: '/project' }))
   on('session.id', () => ({ value: world.session }))
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
   on('turn.start', (_: unknown, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
-  on('process.run', () => ({
-    value: { exitCode: 0, stdout: world.list, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
-  }))
+  on('process.run', (_: unknown, e: any) => {
+    const isClean = e.argv.some((one: string) => one.endsWith('/scripts/clean.mjs'))
+    if (isClean) world.cleans += 1
+    return {
+      value: {
+        exitCode: isClean && world.cleaned === '' ? 1 : 0,
+        stdout: isClean ? world.cleaned : world.list,
+        stderr: isClean && world.cleaned === '' ? 'bad record' : '',
+        isStdoutTruncated: false,
+        isStderrTruncated: false,
+      },
+    }
+  })
   on('process.spawn', async function* () {
-    while (world.news.length === 0) await clock.sleep(1000)
+    while (world.news.length === 0) await clock.sleep(tick)
     yield { stream: 'stdout', text: world.news.shift() }
     return { value: { code: 0, signal: null } }
   })
+  on('agent.spawn', (_: unknown, e: any) => {
+    if (world.noSpawn) return { deny: 'hết chỗ' }
+    world.spawned.push({ subagentType: e.subagentType ?? e.subagent_type, prompt: e.prompt })
+    // The engine reads the id off the result of the Agent call beneath.
+    const agentId = `child-${world.spawned.length}`
+    return { model: 'm', agentId, result: { status: 'async_launched', agentId, resolvedModel: 'm' } }
+  })
+  on('session.send', (_: unknown, e: any) => {
+    if (world.gone.includes(e.to)) return { isDelivered: false, reason: 'gone' }
+    world.sent.push({ to: e.to, text: e.text })
+    return { isDelivered: true }
+  })
+  on('agent.report', (_: unknown, e: any) => ({ text: e.text }))
   on('prompt.submit', async (_: unknown, e: any) => {
     if (world.refuse) return { drop: 'stopped' }
     world.prompts.push(e.text)
@@ -158,8 +204,53 @@ test('an idea the session refuses goes back to the queue', async ($, on) => {
   await ui.unmount()
 })
 
-test('NA news reaches Claude, and a refused one is kept and sent again', async ($, on) => {
+const LIST = 'ag-1  done  0m  lặng 0m  -  ocr-n2\nag-2  done  0m  lặng 0m  -  ocr-n2-r1\nag-3  done  0m  lặng 0m  -  pdf-n4'
+
+const report = ($: any, agentId: string, text: string, status = 'completed') =>
+  $.agent.report({ agentId, subagentType: 'fork', provider: { kind: 'plugin', plugin: 'na-control' }, status, text } as any)
+
+test('news of a job opens one child session, and later news goes to it', async ($, on) => {
   const { world, clock } = await setUp($, on)
+  world.list = LIST
+  world.news.push('- ag-1: PONG')
+  await clock.advance(1000)
+  await clock.settle()
+  expect(world.spawned.length).toBe(1)
+  expect(world.spawned[0]!.subagentType).toBe('fork')
+  expect(world.spawned[0]!.prompt).toContain('- ag-1: PONG')
+  world.news.push('- ag-2: PASS')
+  await clock.advance(1000)
+  await clock.settle()
+  expect(world.spawned.length).toBe(1)
+  expect(world.sent.length).toBe(1)
+  expect(world.sent[0]!.to).toBe('child-1')
+  expect(world.sent[0]!.text).toContain('- ag-2: PASS')
+  // Another job has a child of its own, and the main session heard nothing.
+  world.news.push('- ag-3: PASS')
+  await clock.advance(1000)
+  await clock.settle()
+  expect(world.spawned.length).toBe(2)
+  expect(world.prompts).toEqual([])
+})
+
+test('a child session that is gone is replaced', async ($, on) => {
+  const { world, clock } = await setUp($, on)
+  world.list = LIST
+  world.news.push('- ag-1: một')
+  await clock.advance(1000)
+  await clock.settle()
+  world.gone.push('child-1')
+  world.news.push('- ag-1: hai')
+  await clock.advance(1000)
+  await clock.settle()
+  expect(world.spawned.length).toBe(2)
+  expect(world.spawned[1]!.prompt).toContain('- ag-1: hai')
+  expect(world.prompts).toEqual([])
+})
+
+test('news with no child session goes to the main one, kept while that refuses', async ($, on) => {
+  const { world, clock } = await setUp($, on)
+  world.noSpawn = true
   world.refuse = true
   world.news.push('- run.done ag-1: result: PONG')
   await clock.advance(1000)
@@ -176,6 +267,7 @@ test('NA news reaches Claude, and a refused one is kept and sent again', async (
 
 test('news in the prompt queue is no longer held, so a reload cannot send it twice', async ($, on) => {
   const { world, clock } = await setUp($, on)
+  world.noSpawn = true
   world.hold = true
   world.news.push('- run.done ag-1: result: PONG')
   await clock.advance(1000)
@@ -185,6 +277,62 @@ test('news in the prompt queue is no longer held, so a reload cannot send it twi
   await ui.unmount()
   world.hold = false
   await clock.advance(1000)
+})
+
+test('the main session hears of a child only when it is done, stuck or unclear', async ($, on) => {
+  const { world, clock } = await setUp($, on)
+  world.list = LIST
+  world.news.push('- ag-1: PONG')
+  await clock.advance(1000)
+  await clock.settle()
+  expect((await report($, 'child-1', '[TIẾP TỤC]\nđã mở review')).consumed).toBeDefined()
+  expect((await report($, 'child-1', '[XONG]\nviệc ocr xong')).text).toContain('việc ocr xong')
+  expect((await report($, 'child-1', '[CẦN QUYẾT]\nchọn A hay B')).text).toContain('chọn A hay B')
+  expect((await report($, 'child-1', 'không có nhãn')).text).toBe('không có nhãn')
+  expect((await report($, 'child-1', '[TIẾP TỤC]', 'failed')).consumed).toBe(undefined)
+  // An agent the mod did not open reports as it always did.
+  expect((await report($, 'other', '[TIẾP TỤC]')).consumed).toBe(undefined)
+})
+
+test('the next idea starts when a child ends its turn, and Claude knows the child', async ($, on) => {
+  const { world, clock } = await setUp($, on)
+  world.list = LIST
+  await runNa($, 'idle')
+  await runNa($, 'add Một')
+  await runNa($, 'add Hai')
+  await clock.settle()
+  await endTurn($)
+  world.news.push('- ag-1: PONG')
+  await clock.advance(1000)
+  await clock.settle()
+  await $.tool.run({ tool: 'mcp__na-control__idea_done', id: 1, status: 'done' } as any)
+  expect(world.prompts.length).toBe(1)
+  await $.turn.complete({ agentId: 'child-1', answer: '[XONG]', durationMs: 1, isAborted: false, turnId: 'c', reason: 'answer' } as any)
+  await clock.settle()
+  expect(world.prompts.length).toBe(2)
+  expect(world.prompts[1]).toContain('Hai')
+  await runNa($, 'normal')
+  expect(JSON.stringify((await type($, 'đổi màu')).context)).toContain('ocr (child-1)')
+})
+
+test('finished job folders are cleared each half hour, and a failure is told', async ($, on) => {
+  const { world, clock } = await setUp($, on, 3_600_000)
+  const MINUTE = 60_000
+  world.cleaned = '{"removed":[{"path":"/a","backup":null,"saved":null},{"path":"/b","backup":"refs/na-cleaned/b-1","saved":"/s"}],"kept":[]}'
+  await clock.advance(5 * MINUTE)
+  await clock.settle()
+  expect(world.cleans).toBe(1)
+  expect(world.toasts.at(-1)).toContain('đã dọn 2 thư mục')
+  expect(world.toasts.at(-1)).toContain('1 thư mục chưa gộp')
+  expect(world.toasts.at(-1)).toContain('tệp ngoài git của 1 thư mục')
+  await clock.advance(25 * MINUTE)
+  await clock.settle()
+  expect(world.cleans).toBe(1)
+  world.cleaned = ''
+  await clock.advance(5 * MINUTE)
+  await clock.settle()
+  expect(world.cleans).toBe(2)
+  expect(world.toasts.at(-1)).toContain('bad record')
 })
 
 test('claude mode sends all to Claude alone and holds the queue', async ($, on) => {

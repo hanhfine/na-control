@@ -49,6 +49,7 @@ declare module 'claude-code' {
       view: Shaped<View>
       runs: Shaped<Run[]>
       inbox: Shaped<string[]>
+      children: Shaped<Record<string, string>>
     }
   }
 }

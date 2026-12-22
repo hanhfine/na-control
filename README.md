@@ -1,11 +1,11 @@
 # na-control
 
-Mod cho Claude Code: đổi mode của agent NA ngay trên ô chat, giữ queue ý tưởng và chuyển kết quả của NA về phiên Claude.
+Mod cho Claude Code: đổi mode của agent NA ngay trên ô chat, giữ queue ý tưởng và đưa kết quả của NA vào phiên con của từng việc và tự dọn thư mục job đã xong.
 
 ## Cần có
 
 - Lệnh `aaa` của ALF tại `~/.alf/bin/aaa`. Thiếu nó thì queue vẫn chạy, nhưng relay báo lỗi và không có tin từ NA.
-- Bản Claude Code hỗ trợ mod. Đã chạy test trên engine 2.1.353 của app desktop.
+- Bản Claude Code hỗ trợ mod. Đã chạy test trên engine 2.1.354 của app desktop.
 
 ## Cài
 
@@ -71,6 +71,30 @@ Việc đã xong vẫn nằm trong pane. Khi có hơn 10 việc thì việc xong
 
 Mỗi phiên Claude có bảng task và số mặc định riêng: đổi phiên thì bảng đổi theo. Mode và queue dùng chung cho các phiên cùng project. Mục **NA khác đang chạy, mọi phiên** gồm cả run của phiên khác, vì `aaa agent list` không cho biết run thuộc phiên nào.
 
+### Phiên con cho tin NA
+
+Tin đầu tiên của một việc (`ocr` trong `ocr-n16`) mở một phiên con mang theo hội thoại hiện có; các tin sau của việc đó vào tiếp phiên con ấy. Phiên con soát, mở review, giao sửa và gộp. Phiên chính chỉ nhận báo cáo khi việc đã xong, cần bạn quyết, bị lỗi hoặc không rõ trạng thái.
+
+Phiên con là agent chạy nền trong cùng phiên, xem được ở danh sách tác vụ. Tin không rõ thuộc việc nào vào một phiên con chung. Không mở được phiên con thì tin vào phiên chính như trước.
+
+### Tự dọn thư mục job
+
+Khoảng 30 phút một lần khi có phiên Claude đang mở, mod chạy `scripts/clean.mjs` (cần `node`) để xoá worktree `<repo>-ext-<mã>` của NA và worktree `na-…` nhánh `na/…` của Claude. Thư mục được giữ khi còn run hoặc tiến trình dùng nó, vừa có hoạt động trong 30 phút, đang merge/rebase, bị khoá, hoặc còn worktree con. Phần chưa gộp được giữ thêm tới 24 giờ kể từ lần hoạt động cuối, rồi lưu vào `refs/na-cleaned/<tên>-<giờ>` trước khi xoá. Tệp bị `.gitignore` bỏ qua mà repo gốc không có bản giống hệt được chép vào `~/.alf/aaa/na-cleaned/<tên>-<giờ>/`; hơn 200 MB thì giữ nguyên thư mục. Các thư mục sinh lại được như `node_modules`, `build`, `dist`, `.gradle`, `Library` thì không lưu.
+
+```bash
+node scripts/clean.mjs --dry-run
+```
+
+Lấy lại phần đã lưu, chạy trong repo gốc:
+
+```bash
+git for-each-ref refs/na-cleaned
+```
+
+```bash
+git switch -c <nhánh mới> refs/na-cleaned/<tên>-<giờ>
+```
+
 ## Quy trình trong CLAUDE.md
 
 Mod nhắc Claude làm "theo quy trình NA trong CLAUDE.md", nên project cần có quy trình đó. Mẫu ngắn:
@@ -84,7 +108,7 @@ Mod nhắc Claude làm "theo quy trình NA trong CLAUDE.md", nên project cần 
 - Chia cây xong thì gọi tool `task_board`; gọi lại trước mỗi lần giao lá hoặc mở review và làm đúng số NA nó trả về. Nút đạt thì cập nhật `status: "passed"`.
 - Tên run là `<việc>-n16` (nhiều NA một lá: `<việc>-n16-a1`, `-a2`…); reviewer là `<việc>-n16-r1`, `-r2`…, mặc định 5.
 - Chỉ gộp nút cha khi cả hai con đều đạt.
-- `priority` theo mode NA hiện tại. Giao xong thì kết thúc lượt, mod chuyển tin NA về phiên.
+- `priority` theo mode NA hiện tại. Giao xong thì kết thúc lượt, mod chuyển tin NA vào phiên con của việc đó.
 - Xong một ý tưởng từ queue thì gọi `idea_done` với `status: "done"`; cần người dùng quyết thì `status: "blocked"` kèm câu hỏi.
 ```
 
@@ -92,5 +116,6 @@ Mod nhắc Claude làm "theo quy trình NA trong CLAUDE.md", nên project cần 
 
 ```bash
 claude plugin test .
+node --test scripts/clean.test.mjs
 claude plugin validate .
 ```
